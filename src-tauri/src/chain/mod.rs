@@ -34,6 +34,7 @@ pub struct ChainInput {
 pub struct RpcTestResult {
     pub ok: bool,
     pub chain_id_returned: Option<i64>,
+    pub block_number: Option<u64>,
     pub latency_ms: Option<u64>,
     pub error: Option<String>,
     /// Whether this endpoint supports `eth_call` (contract interaction).
@@ -128,6 +129,234 @@ pub fn delete_chain(id: i64) -> AppResult<()> {
     Ok(())
 }
 
+#[derive(Serialize, Clone)]
+pub struct RpcEndpointRow {
+    pub id: i64,
+    pub chain_id: i64,
+    pub url: String,
+    pub label: String,
+    pub sort: i64,
+    pub enabled: bool,
+    pub last_ok: Option<bool>,
+    pub last_latency_ms: Option<i64>,
+    pub last_probe_at: Option<i64>,
+}
+
+fn validate_rpc_url(url: &str) -> AppResult<String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err(AppError::Invalid("RPC URL required".into()));
+    }
+    if url.len() > 2048 {
+        return Err(AppError::Invalid("RPC URL too long".into()));
+    }
+    if url.chars().any(|c| c.is_whitespace()) {
+        return Err(AppError::Invalid("RPC URL must not contain spaces".into()));
+    }
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(AppError::Invalid("RPC URL must be http(s)".into()));
+    }
+    Ok(url.to_string())
+}
+
+pub fn list_rpc_endpoints(chain_id: Option<i64>) -> AppResult<Vec<RpcEndpointRow>> {
+    crate::db::with_conn(|conn| {
+        let sql = if chain_id.is_some() {
+            "SELECT id, chain_id, url, label, sort, enabled, last_ok, last_latency_ms, last_probe_at
+             FROM rpc_endpoints WHERE chain_id = ?1 ORDER BY sort, id"
+        } else {
+            "SELECT id, chain_id, url, label, sort, enabled, last_ok, last_latency_ms, last_probe_at
+             FROM rpc_endpoints ORDER BY chain_id, sort, id"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let mut out = Vec::new();
+        let mut rows = match chain_id {
+            Some(id) => stmt.query([id])?,
+            None => stmt.query([])?,
+        };
+        while let Some(r) = rows.next()? {
+            out.push(RpcEndpointRow {
+                id: r.get(0)?,
+                chain_id: r.get(1)?,
+                url: r.get(2)?,
+                label: r.get(3)?,
+                sort: r.get(4)?,
+                enabled: r.get::<_, i64>(5)? != 0,
+                last_ok: r.get::<_, Option<i64>>(6)?.map(|v| v != 0),
+                last_latency_ms: r.get(7)?,
+                last_probe_at: r.get(8)?,
+            });
+        }
+        Ok(out)
+    })
+}
+
+pub fn add_rpc_endpoint(chain_id: i64, url: &str, label: &str) -> AppResult<RpcEndpointRow> {
+    if chain_id <= 0 {
+        return Err(AppError::Invalid("chain_id must be positive".into()));
+    }
+    let url = validate_rpc_url(url)?;
+    let label: String = label.trim().chars().take(64).collect();
+    let id = crate::db::with_conn(|conn| {
+        let sort: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(sort), -1) + 1 FROM rpc_endpoints WHERE chain_id = ?1",
+            [chain_id],
+            |r| r.get(0),
+        )?;
+        conn.execute(
+            "INSERT INTO rpc_endpoints(chain_id, url, label, sort, enabled)
+             VALUES (?1,?2,?3,?4,1)
+             ON CONFLICT(chain_id, url) DO UPDATE SET
+               label = excluded.label, enabled = 1",
+            rusqlite::params![chain_id, url, label, sort],
+        )?;
+        let id: i64 = conn.query_row(
+            "SELECT id FROM rpc_endpoints WHERE chain_id = ?1 AND url = ?2",
+            rusqlite::params![chain_id, url],
+            |r| r.get(0),
+        )?;
+        Ok(id)
+    })?;
+    wallet_store::log_activity(
+        "rpc.endpoint.add",
+        &format!("Added RPC endpoint for chain {chain_id}"),
+        None,
+        true,
+    );
+    list_rpc_endpoints(Some(chain_id))?
+        .into_iter()
+        .find(|r| r.id == id)
+        .ok_or_else(|| AppError::NotFound("rpc endpoint".into()))
+}
+
+pub fn delete_rpc_endpoint(id: i64) -> AppResult<()> {
+    let n = crate::db::with_conn(|conn| {
+        Ok(conn.execute("DELETE FROM rpc_endpoints WHERE id = ?1", [id])?)
+    })?;
+    if n == 0 {
+        return Err(AppError::NotFound(format!("rpc endpoint {id}")));
+    }
+    wallet_store::log_activity("rpc.endpoint.delete", &format!("Deleted RPC endpoint #{id}"), None, true);
+    Ok(())
+}
+
+pub fn set_rpc_endpoint_enabled(id: i64, enabled: bool) -> AppResult<()> {
+    let n = crate::db::with_conn(|conn| {
+        Ok(conn.execute(
+            "UPDATE rpc_endpoints SET enabled = ?1 WHERE id = ?2",
+            rusqlite::params![enabled as i64, id],
+        )?)
+    })?;
+    if n == 0 {
+        return Err(AppError::NotFound(format!("rpc endpoint {id}")));
+    }
+    Ok(())
+}
+
+pub fn record_rpc_probe(id: i64, ok: bool, latency_ms: u64) -> AppResult<()> {
+    crate::db::with_conn(|conn| {
+        conn.execute(
+            "UPDATE rpc_endpoints
+             SET last_ok = ?1, last_latency_ms = ?2, last_probe_at = ?3
+             WHERE id = ?4",
+            rusqlite::params![ok as i64, latency_ms as i64, crate::db::now_ms(), id],
+        )?;
+        Ok(())
+    })
+}
+
+/// Expand `{key}` placeholders in an RPC URL using enabled credentials from
+/// `provider_credentials` (matching Alchemy, Ankr, or Infura by hostname).
+pub fn expand_rpc_url(url: &str) -> Vec<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if !trimmed.contains("{key}") {
+        return vec![trimmed.to_string()];
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let provider = if lower.contains("alchemy.com") {
+        "alchemy"
+    } else if lower.contains("ankr.com") {
+        "ankr"
+    } else if lower.contains("infura.io") {
+        "infura"
+    } else {
+        "custom"
+    };
+    let keys = crate::credentials::all_keys(provider);
+    keys.into_iter()
+        .map(|k| trimmed.replace("{key}", &k))
+        .collect()
+}
+
+/// Velox provider endpoint templates per chain ID (`(provider, template_url)`).
+pub fn provider_rpc_templates(chain_id: i64) -> Vec<(&'static str, &'static str)> {
+    match chain_id {
+        1 => vec![
+            ("alchemy", "https://eth-mainnet.g.alchemy.com/v2/{key}"),
+            ("ankr", "https://rpc.ankr.com/eth/{key}"),
+            ("infura", "https://mainnet.infura.io/v3/{key}"),
+        ],
+        8453 => vec![
+            ("alchemy", "https://base-mainnet.g.alchemy.com/v2/{key}"),
+            ("ankr", "https://rpc.ankr.com/base/{key}"),
+            ("infura", "https://base-mainnet.infura.io/v3/{key}"),
+        ],
+        4663 => vec![
+            ("alchemy", "https://robinhood-mainnet.g.alchemy.com/v2/{key}"),
+            ("ankr", "https://rpc.ankr.com/robinhood_mainnet/{key}"),
+        ],
+        33139 => vec![
+            ("alchemy", "https://apechain-mainnet.g.alchemy.com/v2/{key}"),
+        ],
+        56 => vec![
+            ("alchemy", "https://bnb-mainnet.g.alchemy.com/v2/{key}"),
+            ("ankr", "https://rpc.ankr.com/bsc/{key}"),
+        ],
+        11155111 => vec![
+            ("alchemy", "https://eth-sepolia.g.alchemy.com/v2/{key}"),
+            ("ankr", "https://rpc.ankr.com/eth_sepolia/{key}"),
+            ("infura", "https://sepolia.infura.io/v3/{key}"),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+/// Enabled registry endpoints first (with `{key}` expanded), then any
+/// configured RPC provider templates (`alchemy`, `ankr`, `infura`) that have
+/// active keys in `provider_credentials`, then the chain row's comma-separated
+/// fallback list. Duplicates are dropped so an endpoint configured in both
+/// places is only tried once.
+pub fn rpc_candidates(chain_id: i64, fallback: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Ok(rows) = list_rpc_endpoints(Some(chain_id)) {
+        for row in rows.into_iter().filter(|r| r.enabled) {
+            for expanded in expand_rpc_url(&row.url) {
+                if !out.contains(&expanded) {
+                    out.push(expanded);
+                }
+            }
+        }
+    }
+    for (_provider, tmpl) in provider_rpc_templates(chain_id) {
+        for expanded in expand_rpc_url(tmpl) {
+            if !out.contains(&expanded) {
+                out.push(expanded);
+            }
+        }
+    }
+    for url in endpoint_list(fallback) {
+        for expanded in expand_rpc_url(&url) {
+            if !expanded.is_empty() && !out.contains(&expanded) {
+                out.push(expanded);
+            }
+        }
+    }
+    out
+}
+
 /// One shared client for every JSON-RPC call: a client per call meant a fresh
 /// TCP+TLS handshake on each request, which is the dominant cost inside a
 /// launch second. Keep-alive keeps the pool warm between the prep pass and the
@@ -145,6 +374,43 @@ fn rpc_client() -> &'static reqwest::Client {
             .build()
             .expect("rpc client")
     })
+}
+
+/// Execute a JSON-RPC call using the chain's resolved `rpc_candidates` list
+/// (registry endpoints, expanded `{key}` templates, and chain fallback URLs),
+/// failing over on transport/provider errors while returning deterministic
+/// `eth_call` reverts immediately.
+pub async fn rpc_call_chain(
+    chain_id: i64,
+    fallback: &str,
+    method: &str,
+    params: serde_json::Value,
+) -> AppResult<serde_json::Value> {
+    let candidates = rpc_candidates(chain_id, fallback);
+    if candidates.is_empty() {
+        return Err(AppError::Rpc(format!(
+            "no RPC endpoint configured for chain {chain_id}"
+        )));
+    }
+    let mut last_err: Option<AppError> = None;
+    for url in &candidates {
+        match rpc_call(url, method, params.clone()).await {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                if method == "eth_call" {
+                    let lower = e.to_string().to_ascii_lowercase();
+                    if lower.contains("execution reverted")
+                        || lower.contains("\"code\":3")
+                        || lower.contains("\"code\": 3")
+                    {
+                        return Err(e);
+                    }
+                }
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| AppError::Rpc("all RPC endpoints failed".into())))
 }
 
 pub async fn rpc_call(rpc_url: &str, method: &str, params: serde_json::Value) -> AppResult<serde_json::Value> {
@@ -224,6 +490,7 @@ struct EndpointOutcome {
     /// `Err` = the `eth_chainId` call itself failed (transport/parse; message
     /// is display-ready). `Ok` = the id the node returned.
     chain_id: Result<i64, String>,
+    block_number: Option<u64>,
     call_ok: bool,
     latency_ms: u64,
 }
@@ -244,6 +511,7 @@ fn evaluate_chain_probes(
         return RpcTestResult {
             ok: true,
             chain_id_returned: pass.chain_id.as_ref().ok().copied(),
+            block_number: pass.block_number,
             latency_ms: Some(pass.latency_ms),
             error: None,
             eth_call_ok: Some(true),
@@ -251,7 +519,11 @@ fn evaluate_chain_probes(
     }
     let mut failures = Vec::new();
     let mut last_cid = None;
+    let mut last_blk = None;
     for (url, o) in outcomes {
+        if o.block_number.is_some() {
+            last_blk = o.block_number;
+        }
         let why = match &o.chain_id {
             Ok(cid) => {
                 last_cid = Some(*cid);
@@ -267,10 +539,11 @@ fn evaluate_chain_probes(
     }
     let any_call_ok = outcomes
         .iter()
-        .any(|(_, o)| matches!(&o.chain_id, Ok(_)) && o.call_ok);
+        .any(|(_, o)| o.chain_id.is_ok() && o.call_ok);
     RpcTestResult {
         ok: false,
         chain_id_returned: last_cid,
+        block_number: last_blk,
         latency_ms: Some(
             outcomes
                 .iter()
@@ -295,26 +568,17 @@ pub async fn test_chain(id: i64) -> AppResult<RpcTestResult> {
     // Probe every listed endpoint in order and stop at the first that passes;
     // a single dead/misconfigured provider must not fail the whole chain.
     let mut outcomes: Vec<(String, EndpointOutcome)> = Vec::new();
-    for url in endpoint_list(&chain.rpc_url) {
-        let start = std::time::Instant::now();
-        let (chain_id, call_ok, latency_ms) = match eth_chain_id(&url).await {
-            Ok(cid) => {
-                let first = start.elapsed().as_millis() as u64;
-                // Probe eth_call capability — catches Cloudflare/gateway nodes
-                // that accept eth_chainId but fail on contract interaction.
-                let (probe_cid, _blk, call_ok, probe_latency, _probe_err) =
-                    rpc_health_probe(&url).await;
-                let latency = probe_latency.max(first);
-                // Prefer the detailed first answer; the probe re-asks and may
-                // have lost a race with a flapping gateway.
-                (Ok(probe_cid.unwrap_or(cid)), call_ok, latency)
-            }
-            Err(e) => (Err(e.to_string()), false, start.elapsed().as_millis() as u64),
+    for url in rpc_candidates(chain.chain_id, &chain.rpc_url) {
+        let (probe_cid, blk, call_ok, latency_ms, probe_err) = rpc_health_probe(&url).await;
+        let chain_id = match probe_cid {
+            Some(cid) => Ok(cid),
+            None => Err(probe_err.unwrap_or_else(|| "chainId unreachable".to_string())),
         };
         outcomes.push((
             url,
             EndpointOutcome {
                 chain_id,
+                block_number: blk,
                 call_ok,
                 latency_ms,
             },
@@ -349,7 +613,11 @@ pub async fn test_chain(id: i64) -> AppResult<RpcTestResult> {
 }
 
 pub async fn eth_chain_id(rpc_url: &str) -> AppResult<i64> {
-    let v = rpc_call(rpc_url, "eth_chainId", serde_json::json!([])).await?;
+    let target = expand_rpc_url(rpc_url)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| rpc_url.to_string());
+    let v = rpc_call(&target, "eth_chainId", serde_json::json!([])).await?;
     let hex_id = v
         .get("result")
         .and_then(|r| r.as_str())
@@ -359,16 +627,43 @@ pub async fn eth_chain_id(rpc_url: &str) -> AppResult<i64> {
 }
 
 /// Light capability probe: eth_chainId + eth_blockNumber + a trivial
-/// eth_call (ERC20 totalSupply selector 0x18160ddd on the zero address).
-/// Returns (chain_id, block_number_ms, eth_call_ok, latency_ms, error_msg).
+/// eth_call (ERC20 totalSupply selector 0x18160ddd on the zero address) run
+/// concurrently in a single round-trip.
+/// Returns (chain_id, block_number, eth_call_ok, latency_ms, error_msg).
 pub async fn rpc_health_probe(url: &str) -> (Option<i64>, Option<u64>, bool, u64, Option<String>) {
+    if url.contains("{key}") {
+        let expanded = expand_rpc_url(url);
+        let Some(first) = expanded.first() else {
+            return (
+                None,
+                None,
+                false,
+                0,
+                Some("API key required for {key} template — add key in API Settings".into()),
+            );
+        };
+        return Box::pin(rpc_health_probe(first)).await;
+    }
+
     let start = std::time::Instant::now();
 
-    // 1. chainId
-    let chain_id = eth_chain_id(url).await.ok();
+    let cid_fut = eth_chain_id(url);
+    let blk_fut = rpc_call(url, "eth_blockNumber", serde_json::json!([]));
+    let call_fut = rpc_call(
+        url,
+        "eth_call",
+        serde_json::json!([{ "to": "0x0000000000000000000000000000000000000000", "data": "0x18160ddd" }, "latest"]),
+    );
 
-    // 2. blockNumber
-    let block_number = match rpc_call(url, "eth_blockNumber", serde_json::json!([])).await {
+    let (cid_res, blk_res, call_res) = tokio::join!(cid_fut, blk_fut, call_fut);
+    let latency_ms = start.elapsed().as_millis() as u64;
+
+    let (chain_id, cid_err) = match cid_res {
+        Ok(id) => (Some(id), None),
+        Err(e) => (None, Some(redact_urls_in(&e.to_string()))),
+    };
+
+    let block_number = match blk_res {
         Ok(v) => v
             .get("result")
             .and_then(|r| r.as_str())
@@ -376,45 +671,30 @@ pub async fn rpc_health_probe(url: &str) -> (Option<i64>, Option<u64>, bool, u64
         Err(_) => None,
     };
 
-    // 3. eth_call — the test that Cloudflare (and other lightweight gateways)
-    //    fail.  We call `totalSupply()` on the zero address; the revert is
-    //    expected — what we check is whether the node *tries* to execute it
-    //    (returns error code 3 = revert) instead of crashing with -32603.
-    let call_ok = match rpc_call(
-        url,
-        "eth_call",
-        serde_json::json!([{ "to": "0x0000000000000000000000000000000000000000", "data": "0x18160ddd" }, "latest"]),
-    )
-    .await
-    {
-        Ok(v) => {
-            // A revert (code 3) means the node executed the call — that's OK.
-            // -32603 / "Internal error" means it could not even try.
-            let is_internal = v
-                .get("error")
-                .and_then(|e| e.get("message"))
-                .and_then(|m| m.as_str())
-                .map(|m| m.contains("Internal error") || m.contains("-32603"))
-                .unwrap_or(false);
-            !is_internal
+    let call_ok = match call_res {
+        Ok(_) => true,
+        Err(AppError::Rpc(msg)) => {
+            // A revert (code 3 / "execution reverted") means the node executed the call — that's OK.
+            // -32603 / "Internal error" / HTTP errors / method not supported mean it failed.
+            let lower = msg.to_lowercase();
+            (lower.contains("revert")
+                || lower.contains("\"code\":3")
+                || lower.contains("\"code\": 3"))
+                && !lower.contains("internal error")
+                && !lower.contains("-32603")
         }
         Err(_) => false,
     };
-    let latency_ms = start.elapsed().as_millis() as u64;
 
-    (
-        chain_id,
-        block_number,
-        call_ok,
-        latency_ms,
-        if !call_ok {
-            Some("eth_call capability missing (this RPC may fail on mint tasks — add another endpoint as fallback)".into())
-        } else if chain_id.is_none() {
-            Some("chainId unreachable".into())
-        } else {
-            None
-        },
-    )
+    let err_msg = if chain_id.is_none() {
+        Some(cid_err.unwrap_or_else(|| "chainId unreachable".into()))
+    } else if !call_ok {
+        Some("eth_call capability missing (this RPC may fail on mint tasks — add another endpoint as fallback)".into())
+    } else {
+        None
+    };
+
+    (chain_id, block_number, call_ok, latency_ms, err_msg)
 }
 pub async fn native_balance(rpc_url: &str, address: &str) -> AppResult<String> {
     let v = rpc_call(
@@ -431,6 +711,16 @@ pub async fn native_balance(rpc_url: &str, address: &str) -> AppResult<String> {
 
 pub async fn block_number(rpc_url: &str) -> AppResult<u64> {
     let v = rpc_call(rpc_url, "eth_blockNumber", serde_json::json!([])).await?;
+    let hex_id = v
+        .get("result")
+        .and_then(|r| r.as_str())
+        .ok_or_else(|| AppError::Rpc("missing blockNumber".into()))?;
+    u64::from_str_radix(hex_id.trim_start_matches("0x"), 16)
+        .map_err(|_| AppError::Rpc("bad block".into()))
+}
+
+pub async fn block_number_chain(chain_id: i64, fallback: &str) -> AppResult<u64> {
+    let v = rpc_call_chain(chain_id, fallback, "eth_blockNumber", serde_json::json!([])).await?;
     let hex_id = v
         .get("result")
         .and_then(|r| r.as_str())
@@ -519,11 +809,29 @@ pub async fn get_logs_adaptive(
     topics: Vec<serde_json::Value>,
     on_tick: Option<&(dyn Fn(u64, u64) + Sync)>,
 ) -> AppResult<Vec<serde_json::Value>> {
+    let endpoints: Vec<String> = endpoint_list(rpc_url)
+        .into_iter()
+        .flat_map(|u| expand_rpc_url(&u))
+        .filter(|s| !s.is_empty())
+        .collect();
+    get_logs_adaptive_candidates(&endpoints, from_block, to_block, address, topics, on_tick).await
+}
+
+pub async fn get_logs_adaptive_candidates(
+    endpoints: &[String],
+    from_block: u64,
+    to_block: u64,
+    address: Option<&str>,
+    topics: Vec<serde_json::Value>,
+    on_tick: Option<&(dyn Fn(u64, u64) + Sync)>,
+) -> AppResult<Vec<serde_json::Value>> {
     let mut out: Vec<serde_json::Value> = Vec::new();
     if to_block < from_block {
         return Ok(out);
     }
-    let endpoints = endpoint_list(rpc_url);
+    if endpoints.is_empty() {
+        return Err(AppError::Rpc("no RPC endpoint configured for getLogs".into()));
+    }
     let total = to_block - from_block + 1;
     let mut start = from_block;
     let mut span = total;
@@ -531,7 +839,7 @@ pub async fn get_logs_adaptive(
     let mut endpoint_i = 0usize;
     while start <= to_block {
         let end = (start + span - 1).min(to_block);
-        let url = &endpoints[endpoint_i % endpoints.len().max(1)];
+        let url = &endpoints[endpoint_i % endpoints.len()];
         endpoint_i += 1;
         match get_logs_value(url, start, end, address, topics.clone()).await {
             Ok(res) => {
@@ -545,7 +853,7 @@ pub async fn get_logs_adaptive(
                 start = end + 1;
             }
             Err(e) if is_range_error(&e) && end > start => {
-                span = (end - start + 1) / 2;
+                span = (end - start).div_ceil(2);
             }
             Err(e) if is_range_error(&e) => {
                 // Rejected even at a 1-block span — not a range problem the
@@ -669,10 +977,15 @@ pub fn redact_urls_in(msg: &str) -> String {
             .unwrap_or(after.len());
         let url_end = start + scheme.len() + end;
         let body = &rest[start + scheme.len()..url_end];
-        let host_end = body.find('/').unwrap_or(body.len());
+        let host_end = body.find(['/', '?', '#']).unwrap_or(body.len());
+        let authority = &body[..host_end];
+        let host = authority
+            .rsplit_once('@')
+            .map(|(_, h)| h)
+            .unwrap_or(authority);
         out.push_str(&rest[..start]);
         out.push_str(scheme);
-        out.push_str(&body[..host_end]);
+        out.push_str(host);
         out.push_str("/...");
         rest = &rest[url_end..];
     }
@@ -752,6 +1065,7 @@ mod tests {
             url.to_string(),
             EndpointOutcome {
                 chain_id: Ok(8453),
+                block_number: Some(123456),
                 call_ok: true,
                 latency_ms: latency,
             },
@@ -767,6 +1081,7 @@ mod tests {
                 "https://dead.example/v2/KEY".to_string(),
                 EndpointOutcome {
                     chain_id: Err("HTTP 502".into()),
+                    block_number: None,
                     call_ok: false,
                     latency_ms: 300,
                 },
@@ -776,6 +1091,7 @@ mod tests {
         let r = evaluate_chain_probes(8453, &outcomes);
         assert!(r.ok);
         assert_eq!(r.chain_id_returned, Some(8453));
+        assert_eq!(r.block_number, Some(123456));
         assert_eq!(r.latency_ms, Some(95));
         assert_eq!(r.error, None);
         assert_eq!(r.eth_call_ok, Some(true));
@@ -787,6 +1103,7 @@ mod tests {
             "https://rpc.example.com/v2/SUPERSECRET".to_string(),
             EndpointOutcome {
                 chain_id: Ok(1),
+                block_number: Some(100),
                 call_ok: true,
                 latency_ms: 42,
             },
@@ -810,6 +1127,7 @@ mod tests {
             "http://100.79.165.20:8548".to_string(),
             EndpointOutcome {
                 chain_id: Err("HTTP 429".into()),
+                block_number: None,
                 call_ok: false,
                 latency_ms: 7,
             },
@@ -827,6 +1145,7 @@ mod tests {
             "https://ok.example".to_string(),
             EndpointOutcome {
                 chain_id: Ok(8453),
+                block_number: Some(100),
                 call_ok: false,
                 latency_ms: 10,
             },
@@ -866,5 +1185,20 @@ mod tests {
     fn redact_is_a_noop_without_urls() {
         assert_eq!(redact_urls_in("tx 0xabc reverted"), "tx 0xabc reverted");
         assert_eq!(redact_urls_in(""), "");
+    }
+
+    #[test]
+    fn redact_strips_query_params_and_userinfo_secrets() {
+        let q = redact_rpc("https://rpc.example.com?apikey=SECRET_QUERY");
+        assert!(!q.contains("SECRET_QUERY"), "query secret leaked: {q}");
+        assert_eq!(q, "https://rpc.example.com/...");
+
+        let auth = redact_rpc("https://user:PASS123@rpc.example.com:8545/v2/KEY");
+        assert!(!auth.contains("PASS123") && !auth.contains("user") && !auth.contains("KEY"), "userinfo leaked: {auth}");
+        assert_eq!(auth, "https://rpc.example.com:8545/...");
+
+        let frag = redact_rpc("https://rpc.example.com#token=ABC");
+        assert!(!frag.contains("ABC"), "fragment secret leaked: {frag}");
+        assert_eq!(frag, "https://rpc.example.com/...");
     }
 }

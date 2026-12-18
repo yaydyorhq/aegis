@@ -77,7 +77,7 @@ fn war_requeue_applies(mode: &str, retry_until: Option<i64>, now_ms: i64) -> boo
     mode == "execute" && retry_until.map(|d| now_ms < d).unwrap_or(false)
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Clone, Debug)]
 pub struct MintTaskRow {
     pub id: i64,
     pub chain_id: i64,
@@ -113,6 +113,8 @@ pub struct MintTaskRow {
     pub bump_count: i64,
     /// War window deadline (unix ms); see [`WAR_DEFAULT_WINDOW_MS`].
     pub retry_until: Option<i64>,
+    /// `mint` or `transfer` — same engine, different UI surface.
+    pub kind: String,
 }
 
 #[derive(Clone, Default)]
@@ -253,7 +255,7 @@ pub fn count_runnable() -> AppResult<i64> {
     })
 }
 
-const SELECT_COLS: &str = "id, chain_id, contract, quantity, value_wei, calldata, status, tx_hash, error, wallet_id, created_at, updated_at, function_name, is_hex, parameters, rpc_endpoints, flashbots, gas_limit, max_fee_gwei, priority_fee_gwei, nonce_override, scheduled_at, delay_ms, mode, poll_attempts, auto_retries, opensea_ref, prev_tx_hash, bump_count, retry_until";
+const SELECT_COLS: &str = "id, chain_id, contract, quantity, value_wei, calldata, status, tx_hash, error, wallet_id, created_at, updated_at, function_name, is_hex, parameters, rpc_endpoints, flashbots, gas_limit, max_fee_gwei, priority_fee_gwei, nonce_override, scheduled_at, delay_ms, mode, poll_attempts, auto_retries, opensea_ref, prev_tx_hash, bump_count, retry_until, kind";
 
 fn map_row(r: &rusqlite::Row) -> rusqlite::Result<MintTaskRow> {
     Ok(MintTaskRow {
@@ -287,6 +289,7 @@ fn map_row(r: &rusqlite::Row) -> rusqlite::Result<MintTaskRow> {
         prev_tx_hash: r.get(27)?,
         bump_count: r.get(28)?,
         retry_until: r.get(29)?,
+        kind: r.get(30)?,
     })
 }
 
@@ -297,29 +300,49 @@ const ACTIVE_STATUSES: &str = "'pending','draft','signing','broadcasting'";
 /// the IPC payload must not.
 const LIST_HISTORY_CAP: usize = 1000;
 
-pub fn list_tasks() -> AppResult<Vec<MintTaskRow>> {
+fn list_tasks_by_kind(kind: &str) -> AppResult<Vec<MintTaskRow>> {
     crate::db::with_conn(|conn| {
         // Active rows are never capped — a queued task must not vanish because
         // old finished runs filled the budget. History contributes at most
         // LIST_HISTORY_CAP newest rows.
         let sql = format!(
             "SELECT {SELECT_COLS} FROM (
-                 SELECT {SELECT_COLS} FROM mint_tasks WHERE status IN ({ACTIVE_STATUSES})
+                 SELECT {SELECT_COLS} FROM mint_tasks WHERE kind=?1 AND status IN ({ACTIVE_STATUSES})
                  UNION ALL
                  SELECT {SELECT_COLS} FROM (
-                     SELECT {SELECT_COLS} FROM mint_tasks WHERE status NOT IN ({ACTIVE_STATUSES})
+                     SELECT {SELECT_COLS} FROM mint_tasks WHERE kind=?1 AND status NOT IN ({ACTIVE_STATUSES})
                      ORDER BY created_at DESC, id DESC LIMIT {LIST_HISTORY_CAP}
                  )
              ) ORDER BY created_at DESC, id DESC"
         );
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map([], map_row)?;
+        let rows = stmt.query_map([kind], map_row)?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
         }
         Ok(out)
     })
+}
+
+pub fn list_tasks() -> AppResult<Vec<MintTaskRow>> {
+    list_tasks_by_kind("mint")
+}
+
+pub fn list_transfer_tasks() -> AppResult<Vec<MintTaskRow>> {
+    list_tasks_by_kind("transfer")
+}
+
+pub fn list_approval_tasks() -> AppResult<Vec<MintTaskRow>> {
+    list_tasks_by_kind("approval")
+}
+
+pub fn list_instant_sell_tasks() -> AppResult<Vec<MintTaskRow>> {
+    list_tasks_by_kind("instant_sell")
+}
+
+pub fn list_swap_tasks() -> AppResult<Vec<MintTaskRow>> {
+    list_tasks_by_kind("swap")
 }
 
 pub fn get_task(id: i64) -> AppResult<MintTaskRow> {
@@ -402,7 +425,7 @@ async fn pick_healthy_endpoint(endpoints: &[String], expected_chain: i64) -> (St
 /// succeed, so these must never be auto-requeued or polled as "maybe landed".
 fn is_permanent_err(msg: &str) -> bool {
     let m = msg.to_ascii_lowercase();
-    const PERMANENT: [&str; 8] = [
+    const PERMANENT: [&str; 12] = [
         "revert",
         "insufficient funds",
         "chain mismatch",
@@ -414,6 +437,10 @@ fn is_permanent_err(msg: &str) -> bool {
         // The nonce is already consumed by another tx — a retry with the same
         // nonce is rejected again; needs a fresh nonce read, not a requeue.
         "nonce too low",
+        "intrinsic gas too low",
+        "exceeds block gas limit",
+        "max fee per gas less than block base fee",
+        "replacement transaction underpriced",
     ];
     PERMANENT.iter().any(|p| m.contains(p))
 }
@@ -979,7 +1006,8 @@ async fn diagnose_empty_revert(
 }
 
 /// Core enqueue logic. `status` is `"pending"` (auto-run) or `"draft"` (manual promote).
-fn enqueue_inner(a: EnqueueArgs, status: &str) -> AppResult<MintTaskRow> {
+/// `kind` is `"mint"` or `"transfer"` — both run on the same scheduler.
+pub(crate) fn enqueue_inner(a: EnqueueArgs, status: &str, kind: &str) -> AppResult<MintTaskRow> {
     if !crate::vault::is_unlocked()? {
         return Err(AppError::VaultLocked);
     }
@@ -1054,7 +1082,7 @@ fn enqueue_inner(a: EnqueueArgs, status: &str) -> AppResult<MintTaskRow> {
         }
         // Even-length: pure hex must be even; with {address} (40 nibbles, even)
         // the remaining static segments must themselves sum to an even length.
-        if static_hex.len() % 2 != 0 {
+        if !static_hex.len().is_multiple_of(2) {
             return Err(AppError::Invalid(
                 "calldata must have even hex length (also after {address} substitution)".into(),
             ));
@@ -1093,8 +1121,14 @@ fn enqueue_inner(a: EnqueueArgs, status: &str) -> AppResult<MintTaskRow> {
         ("priority_fee_gwei", &a.priority_fee_gwei),
     ] {
         if let Some(x) = opt_trim(v) {
-            x.parse::<f64>()
+            let parsed = x
+                .parse::<f64>()
                 .map_err(|_| AppError::Invalid(format!("{label} must be a number or auto")))?;
+            if !parsed.is_finite() || parsed < 0.0 {
+                return Err(AppError::Invalid(format!(
+                    "{label} must be a non-negative finite number"
+                )));
+            }
         }
     }
     if let Some(n) = opt_trim(&a.nonce_override) {
@@ -1131,7 +1165,13 @@ fn enqueue_inner(a: EnqueueArgs, status: &str) -> AppResult<MintTaskRow> {
     let max_fee_gwei = opt_trim(&a.max_fee_gwei);
     let priority_fee_gwei = opt_trim(&a.priority_fee_gwei);
     let nonce_override = opt_trim(&a.nonce_override);
-    let fn_name = if a.is_hex { None } else { function_name };
+    // Raw hex mints clear function_name; swap/approval/transfer tasks keep their
+    // step label (e.g. "swap:approve", "wrap:wrap") for queue UI & dependency tracking.
+    let fn_name = if a.is_hex && kind == "mint" {
+        None
+    } else {
+        function_name
+    };
     let value_wei = a.value_wei.as_ref().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
 
     let id = crate::db::with_conn(|conn| {
@@ -1147,7 +1187,7 @@ fn enqueue_inner(a: EnqueueArgs, status: &str) -> AppResult<MintTaskRow> {
                   WHERE wallet_id=?1 AND chain_id=?2 AND contract=?3
                     AND calldata IS ?4 AND opensea_ref IS ?5 AND scheduled_at IS ?6
                     AND mode IS ?7 AND function_name IS ?8 AND parameters IS ?9
-                    AND quantity=?10 AND value_wei IS ?11
+                    AND quantity=?10 AND value_wei IS ?11 AND kind=?12
                     AND status IN ('pending','signing','broadcasting')
                   LIMIT 1",
                 rusqlite::params![
@@ -1161,7 +1201,8 @@ fn enqueue_inner(a: EnqueueArgs, status: &str) -> AppResult<MintTaskRow> {
                     fn_name,
                     parameters,
                     a.quantity,
-                    value_wei
+                    value_wei,
+                    kind
                 ],
                 |r| r.get(0),
             )
@@ -1176,9 +1217,9 @@ fn enqueue_inner(a: EnqueueArgs, status: &str) -> AppResult<MintTaskRow> {
                 chain_id, contract, quantity, value_wei, calldata, status, wallet_id, created_at, updated_at,
                 function_name, is_hex, parameters, rpc_endpoints, flashbots,
                 gas_limit, max_fee_gwei, priority_fee_gwei, nonce_override,
-                scheduled_at, delay_ms, mode, opensea_ref, retry_until
+                scheduled_at, delay_ms, mode, opensea_ref, retry_until, kind
              )
-             VALUES (?1,?2,?3,?4,?5,?20,?6,?7,?7, ?8,?9,?10,?11,?12, ?13,?14,?15,?16, ?17,?18,?19,?21,?22)",
+             VALUES (?1,?2,?3,?4,?5,?20,?6,?7,?7, ?8,?9,?10,?11,?12, ?13,?14,?15,?16, ?17,?18,?19,?21,?22,?23)",
             rusqlite::params![
                 a.chain_id,
                 c,
@@ -1202,15 +1243,29 @@ fn enqueue_inner(a: EnqueueArgs, status: &str) -> AppResult<MintTaskRow> {
                 status,
                 a.opensea_ref,
                 retry_until,
+                kind,
             ],
         )?;
         Ok(conn.last_insert_rowid())
     })?;
 
+    let noun = match kind {
+        "transfer" => "transfer",
+        "approval" => "approval",
+        "instant_sell" => "instant sell",
+        "swap" => "swap",
+        _ => "mint",
+    };
     wallet_store::log_activity(
-        "mint.enqueue",
+        match kind {
+            "transfer" => "transfer.enqueue",
+            "approval" => "approval.enqueue",
+            "instant_sell" => "instant_sell.enqueue",
+            "swap" => "swap.enqueue",
+            _ => "mint.enqueue",
+        },
         &format!(
-            "{} mint #{id} → {c} x{} on chain {} ({mode})",
+            "{} {noun} #{id} → {c} x{} on chain {} ({mode})",
             if status == "draft" { "Drafted" } else { "Queued" },
             a.quantity,
             a.chain_id
@@ -1223,13 +1278,13 @@ fn enqueue_inner(a: EnqueueArgs, status: &str) -> AppResult<MintTaskRow> {
 
 /// Queue a mint task for immediate processing by the auto-run scheduler.
 pub fn enqueue(a: EnqueueArgs) -> AppResult<MintTaskRow> {
-    enqueue_inner(a, "pending")
+    enqueue_inner(a, "pending", "mint")
 }
 
 /// Store a mint task as a draft — visible on the Minting page but NOT run
 /// until the user promotes it (`promote_task` / `promote_all_drafts`).
 pub fn enqueue_draft(a: EnqueueArgs) -> AppResult<MintTaskRow> {
-    enqueue_inner(a, "draft")
+    enqueue_inner(a, "draft", "mint")
 }
 
 /// Promote a draft task to `pending` so the auto-run scheduler picks it up.
@@ -1387,7 +1442,7 @@ pub async fn retry_task(id: i64) -> AppResult<MintTaskRow> {
 pub async fn retry_all_failed() -> AppResult<i64> {
     let candidates: Vec<MintTaskRow> = crate::db::with_conn(|conn| {
         let mut stmt = conn.prepare(&format!(
-            "SELECT {SELECT_COLS} FROM mint_tasks WHERE status IN ('failed','canceled','cancelled')"
+            "SELECT {SELECT_COLS} FROM mint_tasks WHERE kind='mint' AND status IN ('failed','canceled','cancelled')"
         ))?;
         let rows = stmt.query_map([], map_row)?;
         let mut out = Vec::new();
@@ -1569,14 +1624,12 @@ pub(crate) fn encode_word_address(addr: &str) -> AppResult<[u8; 32]> {
 
 pub(crate) fn encode_word_uint(v: &str) -> AppResult<[u8; 32]> {
     let s = v.trim();
-    let u = if let Some(h) = s.strip_prefix("0x") {
+    let u = if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         alloy::primitives::U256::from_str_radix(h, 16)
             .map_err(|_| AppError::Invalid(format!("bad uint param: {v}")))?
     } else {
-        let n: u128 = s
-            .parse()
-            .map_err(|_| AppError::Invalid(format!("bad uint param: {v}")))?;
-        alloy::primitives::U256::from(n)
+        alloy::primitives::U256::from_str_radix(s, 10)
+            .map_err(|_| AppError::Invalid(format!("bad uint param: {v}")))?
     };
     let mut out = [0u8; 32];
     out.copy_from_slice(&u.to_be_bytes::<32>());
@@ -1641,7 +1694,22 @@ fn resolve_param_val(
 
 fn encode_dynamic_tail(t: &str, val: &ParamVal) -> AppResult<Vec<u8>> {
     let base = t.split('[').next().unwrap_or(t).trim();
-    if base == "bytes" || base == "string" {
+    if base == "string" {
+        let bytes: Vec<u8> = match val {
+            ParamVal::Static(s) => s.as_bytes().to_vec(),
+            ParamVal::HexBytes(h) => h.as_bytes().to_vec(),
+            ParamVal::Proof(_) => {
+                return Err(AppError::Invalid("proof cannot encode as string".into()));
+            }
+        };
+        let mut out = Vec::with_capacity(32 + bytes.len().div_ceil(32) * 32);
+        out.extend_from_slice(&alloy::primitives::U256::from(bytes.len()).to_be_bytes::<32>());
+        out.extend_from_slice(&bytes);
+        let pad = (32 - (bytes.len() % 32)) % 32;
+        out.extend(std::iter::repeat_n(0u8, pad));
+        return Ok(out);
+    }
+    if base == "bytes" {
         let raw = match val {
             ParamVal::HexBytes(h) => h.trim_start_matches("0x").to_string(),
             ParamVal::Static(s) => s.trim_start_matches("0x").to_string(),
@@ -1891,8 +1959,10 @@ fn parse_rpc_list(task: &MintTaskRow, chain_default: &str) -> Vec<String> {
             }
         }
     }
-    if out.is_empty() {
-        out.push(chain_default.to_string());
+    for url in crate::chain::rpc_candidates(task.chain_id, chain_default) {
+        if !out.contains(&url) {
+            out.push(url);
+        }
     }
     if task.flashbots && !out.iter().any(|u| u.contains("flashbots")) {
         out.push(FLASHBOTS_RPC.to_string());
@@ -1967,7 +2037,7 @@ async fn fetch_opensea_mint_data(
     let network = u64::try_from(chain_id).unwrap_or(0);
     let qty = u64::try_from(quantity).unwrap_or(1).max(1);
 
-    let client = crate::opensea::OpenSeaClient::new()?;
+    let mut client = crate::opensea::OpenSeaClient::new()?;
     let key = collection_cache_key(&parsed.collection, chain_id);
     let mut attempt: u32 = 0;
     loop {
@@ -2302,7 +2372,7 @@ pub async fn process_task(id: i64) -> AppResult<MintTaskRow> {
             if let Ok(t) = &out {
                 if t.status == "broadcasting"
                     && t.bump_count < MAX_BUMPS
-                    && attempts >= 1 + t.bump_count * 2
+                    && attempts > t.bump_count * 2
                 {
                     match bump_stuck_tx(id).await {
                         Ok(Some(_)) => bumped = true,
@@ -2329,6 +2399,63 @@ pub async fn process_task(id: i64) -> AppResult<MintTaskRow> {
     if let Some(sched) = task.scheduled_at {
         if crate::db::now_ms() < sched {
             return Ok(task);
+        }
+    }
+    // Multi-step swap barrier (approve -> swap): never simulate or broadcast a
+    // later swap step for the same (wallet, chain) while an earlier swap step
+    // is still signing/broadcasting — otherwise eth_estimateGas reverts on
+    // insufficient ERC-20 allowance. Also fail cleanly if the paired earlier
+    // step for the same Relay request_id already failed/canceled.
+    if task.kind == "swap" {
+        if let Some(wid) = task.wallet_id {
+            enum SwapGate {
+                Ready,
+                WaitForEarlier,
+                PriorStepFailed(i64),
+            }
+            let gate = crate::db::with_conn(|conn| {
+                let in_flight: Option<i64> = conn
+                    .query_row(
+                        "SELECT id FROM mint_tasks
+                          WHERE kind = 'swap' AND wallet_id = ?1 AND chain_id = ?2
+                            AND id < ?3 AND status IN ('signing', 'broadcasting')
+                          LIMIT 1",
+                        rusqlite::params![wid, task.chain_id, task.id],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                if in_flight.is_some() {
+                    return Ok(SwapGate::WaitForEarlier);
+                }
+                if let Some(ref req_id) = task.parameters {
+                    let prior_failed: Option<i64> = conn
+                        .query_row(
+                            "SELECT id FROM mint_tasks
+                              WHERE kind = 'swap' AND wallet_id = ?1 AND chain_id = ?2
+                                AND parameters = ?3 AND id < ?4
+                                AND status IN ('failed', 'canceled')
+                              LIMIT 1",
+                            rusqlite::params![wid, task.chain_id, req_id, task.id],
+                            |r| r.get(0),
+                        )
+                        .ok();
+                    if let Some(fid) = prior_failed {
+                        return Ok(SwapGate::PriorStepFailed(fid));
+                    }
+                }
+                Ok(SwapGate::Ready)
+            })?;
+            match gate {
+                SwapGate::WaitForEarlier => return Ok(task),
+                SwapGate::PriorStepFailed(fid) => {
+                    let msg = format!(
+                        "prior swap step #{fid} failed or was canceled — retry or re-queue"
+                    );
+                    set_status(id, "failed", None, Some(&msg));
+                    return get_task(id);
+                }
+                SwapGate::Ready => {}
+            }
         }
     }
 
@@ -2783,15 +2910,15 @@ pub async fn process_task(id: i64) -> AppResult<MintTaskRow> {
     let (max_fee, tip) = if task.max_fee_gwei.is_some() || task.priority_fee_gwei.is_some() {
         let max_fee = match &task.max_fee_gwei {
             Some(s) => match s.parse::<f64>() {
-                Ok(g) => (g * 1e9) as u128,
-                Err(_) => return fail(format!("bad max_fee_gwei: {s}")),
+                Ok(g) if g.is_finite() && g >= 0.0 => (g * 1e9) as u128,
+                _ => return fail(format!("bad max_fee_gwei: {s}")),
             },
             None => observed_gas_price.saturating_mul(auto_mult) / 100,
         };
         let tip = match &task.priority_fee_gwei {
             Some(s) => match s.parse::<f64>() {
-                Ok(g) => (g * 1e9) as u128,
-                Err(_) => return fail(format!("bad priority_fee_gwei: {s}")),
+                Ok(g) if g.is_finite() && g >= 0.0 => (g * 1e9) as u128,
+                _ => return fail(format!("bad priority_fee_gwei: {s}")),
             },
             None => {
                 let t = max_fee / 10;
@@ -2868,7 +2995,7 @@ pub async fn process_task(id: i64) -> AppResult<MintTaskRow> {
                 .filter(|u| u.contains("flashbots"))
                 .cloned()
                 .collect();
-            if !v.iter().any(|u| *u == primary) {
+            if !v.contains(&primary) {
                 v.push(primary.clone());
             }
             v
@@ -2881,7 +3008,7 @@ pub async fn process_task(id: i64) -> AppResult<MintTaskRow> {
         _ => {
             let mut v = endpoints;
             if let Some(seq) = sequencer_url {
-                if !v.iter().any(|u| *u == seq) {
+                if !v.contains(&seq) {
                     v.insert(0, seq);
                 }
             }
@@ -2891,6 +3018,7 @@ pub async fn process_task(id: i64) -> AppResult<MintTaskRow> {
 
     let mut first_hash: Option<String> = None;
     let mut last_err: Option<String> = None;
+    let gap_ms = inter_send_gap_ms(&task.mode, task.delay_ms);
 
     for (i, url) in send_targets.iter().enumerate() {
         if task.mode == "sweep" && first_hash.is_some() {
@@ -2903,8 +3031,8 @@ pub async fn process_task(id: i64) -> AppResult<MintTaskRow> {
         if task.mode == "execute" && !task.flashbots && first_hash.is_some() {
             break;
         }
-        if task.delay_ms > 0 && i > 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(task.delay_ms as u64)).await;
+        if gap_ms > 0 && i > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(gap_ms)).await;
         }
         match chain::send_raw_transaction(url, &signed).await {
             Ok(hash) => {
@@ -3016,21 +3144,32 @@ async fn poll_receipt(id: i64, hash: &str) -> AppResult<MintTaskRow> {
                 if cid != task.chain_id {
                     continue;
                 }
-                let probe = tokio::time::timeout(
-                    std::time::Duration::from_secs(6),
-                    chain::rpc_call(
-                        url,
-                        "eth_getTransactionByHash",
-                        serde_json::json!([hash]),
-                    ),
-                )
-                .await;
-                if let Ok(Ok(v)) = probe {
-                    probe_answered = true;
-                    if v.get("result").map(|r| !r.is_null()).unwrap_or(false) {
-                        probe_known = true;
-                        break;
+                let mut probe_hashes: Vec<&str> = vec![hash];
+                if let Some(p) = prev.as_deref() {
+                    if p != hash {
+                        probe_hashes.push(p);
                     }
+                }
+                for h in &probe_hashes {
+                    let probe = tokio::time::timeout(
+                        std::time::Duration::from_secs(6),
+                        chain::rpc_call(
+                            url,
+                            "eth_getTransactionByHash",
+                            serde_json::json!([h]),
+                        ),
+                    )
+                    .await;
+                    if let Ok(Ok(v)) = probe {
+                        probe_answered = true;
+                        if v.get("result").map(|r| !r.is_null()).unwrap_or(false) {
+                            probe_known = true;
+                            break;
+                        }
+                    }
+                }
+                if probe_known {
+                    break;
                 }
             }
             if probe_answered && !probe_known {
@@ -3446,10 +3585,12 @@ pub fn spawn_pending() -> AppResult<Vec<MintTaskRow>> {
     Ok(results)
 }
 
+type LaunchResult = (Vec<i64>, Vec<tokio::task::JoinHandle<Vec<MintTaskRow>>>);
+
 /// Select runnable tasks, spawn one sequential lane per *free* wallet and
 /// resume detached receipt polls. Returns the broadcasting ids and the lanes
 /// the caller may await (or drop to detach).
-fn launch_lanes() -> AppResult<(Vec<i64>, Vec<tokio::task::JoinHandle<Vec<MintTaskRow>>>)> {
+fn launch_lanes() -> AppResult<LaunchResult> {
     let (pending, broadcasting): (Vec<(i64, Option<i64>)>, Vec<i64>) = crate::db::with_conn(|conn| {
         let mut pending = Vec::new();
         let mut broadcasting = Vec::new();
@@ -3530,6 +3671,17 @@ pub fn recover_stale_tasks() {
     });
 }
 
+const SPAM_MIN_GAP_MS: u64 = 50;
+
+fn inter_send_gap_ms(mode: &str, delay_ms: i64) -> u64 {
+    let base = u64::try_from(delay_ms.max(0)).unwrap_or(0);
+    if mode == "spam" {
+        base.max(SPAM_MIN_GAP_MS)
+    } else {
+        base
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3565,7 +3717,7 @@ mod tests {
         for b in bytes {
             hexed.push_str(&format!("{b:02x}"));
         }
-        while hexed.len() % 64 != 0 {
+        while !hexed.len().is_multiple_of(64) {
             hexed.push('0');
         }
         data.push_str(&hexed);
@@ -4283,9 +4435,7 @@ mod tests {
         };
 
         let first = enqueue(common.clone()).expect("first enqueue");
-        let err = enqueue(common.clone())
-            .err()
-            .expect("duplicate must be rejected");
+        let err = enqueue(common.clone()).expect_err("duplicate must be rejected");
         assert!(
             err.to_string().contains("already queued"),
             "unexpected error: {err}"
@@ -4575,5 +4725,122 @@ mod tests {
                 "err={err}"
             );
         }
+    }
+
+    #[test]
+    fn spam_mode_enforces_minimum_send_gap() {
+        assert_eq!(inter_send_gap_ms("spam", 0), SPAM_MIN_GAP_MS);
+        assert_eq!(inter_send_gap_ms("spam", -10), SPAM_MIN_GAP_MS);
+        assert_eq!(inter_send_gap_ms("spam", 250), 250);
+        assert_eq!(inter_send_gap_ms("execute", 0), 0);
+        assert_eq!(inter_send_gap_ms("sweep", 120), 120);
+    }
+
+    #[test]
+    fn encode_uint_256bit_and_utf8_string_params() {
+        // Value > u128::MAX (2^200)
+        let big = "1606938044258990275541962092341162602522202993782792835301376";
+        let word = encode_word_uint(big).expect("256-bit decimal uint must encode");
+        let parsed = alloy::primitives::U256::from_be_bytes(word);
+        assert_eq!(parsed.to_string(), big);
+
+        // Dynamic string encodes raw UTF-8 bytes instead of hex-decoding
+        let tail = encode_dynamic_tail("string", &ParamVal::Static("hello".into()))
+            .expect("utf-8 string must encode");
+        assert_eq!(tail.len(), 64);
+        assert_eq!(tail[31], 5);
+        assert_eq!(&tail[32..37], b"hello");
+    }
+
+    #[test]
+    fn enqueue_rejects_nan_or_negative_fees_and_keeps_swap_label() {
+        let _g = crate::db::test_support::serial_guard();
+        let dir = std::env::temp_dir().join(format!("aegis_mint_fee_{}", crate::db::now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _ = crate::db::init(&dir.join("m.db"));
+        if !crate::vault::is_unlocked().unwrap_or(false) {
+            let _ = crate::vault::unlock_or_create("test-pass-123");
+        }
+        let w = wallet_store::create_wallet("fee-check-w", None).unwrap();
+
+        let bad_fee = EnqueueArgs {
+            wallet_id: w.id,
+            chain_id: 8453,
+            contract: "0x2222222222222222222222222222222222222222".into(),
+            quantity: 1,
+            is_hex: true,
+            calldata: Some("0xabcdef".into()),
+            max_fee_gwei: Some("NaN".into()),
+            ..Default::default()
+        };
+        assert!(enqueue_inner(bad_fee, "pending", "mint").is_err());
+
+        let neg_tip = EnqueueArgs {
+            wallet_id: w.id,
+            chain_id: 8453,
+            contract: "0x2222222222222222222222222222222222222222".into(),
+            quantity: 1,
+            is_hex: true,
+            calldata: Some("0xabcdef".into()),
+            priority_fee_gwei: Some("-1.5".into()),
+            ..Default::default()
+        };
+        assert!(enqueue_inner(neg_tip, "pending", "mint").is_err());
+
+        // Swap step preserves function_name even when is_hex = true
+        let swap_approve = enqueue_inner(
+            EnqueueArgs {
+                wallet_id: w.id,
+                chain_id: 8453,
+                contract: "0x3333333333333333333333333333333333333333".into(),
+                quantity: 1,
+                is_hex: true,
+                function_name: Some("swap:approve".into()),
+                parameters: Some("0xreq_barrier".into()),
+                calldata: Some("0x095ea7b3".into()),
+                ..Default::default()
+            },
+            "broadcasting",
+            "swap",
+        )
+        .unwrap();
+        assert_eq!(swap_approve.function_name.as_deref(), Some("swap:approve"));
+
+        // Step 2 (pending) must stay pending while step 1 is broadcasting!
+        let swap_exec = enqueue_inner(
+            EnqueueArgs {
+                wallet_id: w.id,
+                chain_id: 8453,
+                contract: "0x4444444444444444444444444444444444444444".into(),
+                quantity: 1,
+                is_hex: true,
+                function_name: Some("swap:swap".into()),
+                parameters: Some("0xreq_barrier".into()),
+                calldata: Some("0xabcdef".into()),
+                ..Default::default()
+            },
+            "pending",
+            "swap",
+        )
+        .unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let deferred = rt.block_on(process_task(swap_exec.id)).unwrap();
+        assert_eq!(
+            deferred.status, "pending",
+            "swap step 2 must wait while step 1 is broadcasting"
+        );
+
+        // If step 1 fails, paired step 2 fails cleanly instead of sending unapproved tx.
+        set_status(swap_approve.id, "failed", None, Some("reverted"));
+        let failed = rt.block_on(process_task(swap_exec.id)).unwrap();
+        assert_eq!(failed.status, "failed");
+        assert!(failed
+            .error
+            .unwrap_or_default()
+            .contains("prior swap step"));
     }
 }

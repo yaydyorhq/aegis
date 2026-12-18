@@ -57,6 +57,21 @@ fn migrate(conn: &Connection) -> AppResult<()> {
     ensure_column(conn, "nft_cache", "opensea_url", "TEXT")?;
     ensure_column(
         conn,
+        "nft_cache",
+        "standard",
+        "TEXT NOT NULL DEFAULT 'erc721'",
+    )?;
+    ensure_column(
+        conn,
+        "nft_cache",
+        "quantity",
+        "INTEGER NOT NULL DEFAULT 1",
+    )?;
+    ensure_column(conn, "nft_cache", "rarity_rank", "INTEGER")?;
+    ensure_column(conn, "nft_cache", "rarity_max", "INTEGER")?;
+    ensure_column(conn, "nft_cache", "collection_slug", "TEXT")?;
+    ensure_column(
+        conn,
         "mint_tasks",
         "poll_attempts",
         "INTEGER NOT NULL DEFAULT 0",
@@ -86,6 +101,15 @@ fn migrate(conn: &Connection) -> AppResult<()> {
     // on-chain before the drop opens (SeaDrop NotActive) is re-armed instead of
     // failed until this moment. NULL = legacy one-shot behavior.
     ensure_column(conn, "mint_tasks", "retry_until", "INTEGER")?;
+    // Task family: "mint" (default), "transfer", or "approval". The same durable
+    // scheduler, nonce allocator and receipt poller drive all three; the column
+    // keeps the Minting, Transfer and Bulk Sell pages from listing each other's work.
+    ensure_column(
+        conn,
+        "mint_tasks",
+        "kind",
+        "TEXT NOT NULL DEFAULT 'mint'",
+    )?;
     // Fund receipt polling: attempts accumulate across runner re-entries so a
     // dropped tx cannot keep a job's queue alive forever.
     ensure_column(
@@ -98,6 +122,35 @@ fn migrate(conn: &Connection) -> AppResult<()> {
     // fund receipt poll hand it back when the tx proves to be a phantom
     // (stamped pre-broadcast, never accepted by any node).
     ensure_column(conn, "fund_txs", "tx_nonce", "INTEGER")?;
+    migrate_api_keys(conn)?;
+    Ok(())
+}
+
+/// One-time copy of the legacy single-key-per-provider rows into the
+/// multi-credential table. The old table is left untouched so a downgrade can
+/// still read it; nothing writes to it after this migration.
+fn migrate_api_keys(conn: &Connection) -> AppResult<()> {
+    const KEY: &str = "credentials.migrated_api_keys";
+    let done: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key = ?1", [KEY], |r| r.get(0))
+        .ok();
+    if done.is_some() {
+        return Ok(());
+    }
+    let now = now_ms();
+    conn.execute(
+        "INSERT INTO provider_credentials(provider, label, key_enc, nonce, base_url, sort, enabled, created_at)
+         SELECT provider, '', key_enc, nonce, base_url, 0, 1, ?1 FROM api_keys
+         WHERE NOT EXISTS (
+           SELECT 1 FROM provider_credentials pc WHERE pc.provider = api_keys.provider
+         )",
+        [now],
+    )?;
+    conn.execute(
+        "INSERT INTO meta(key, value) VALUES (?1, '1')
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [KEY],
+    )?;
     Ok(())
 }
 
@@ -214,6 +267,15 @@ fn seed_chains(conn: &Connection) -> AppResult<()> {
             [PRUNE_KEY],
         )?;
     }
+    // Repair any rpc_endpoints rows that were stored with `chains.id` (row PK)
+    // instead of `chains.chain_id` (EVM chain ID).
+    let _ = conn.execute(
+        "UPDATE OR IGNORE rpc_endpoints
+         SET chain_id = (SELECT c.chain_id FROM chains c WHERE c.id = rpc_endpoints.chain_id)
+         WHERE chain_id NOT IN (SELECT chain_id FROM chains)
+           AND chain_id IN (SELECT id FROM chains)",
+        [],
+    );
     Ok(())
 }
 
@@ -317,15 +379,48 @@ mod tests {
         // so we only assert schema SQL applies cleanly on a local connection.
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(schema::SCHEMA).unwrap();
-    let count: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN
-             ('wallets','chains','activity','mint_tasks','eligibility_checks','nft_cache','api_keys','pnl_scans','wallet_groups','fund_jobs','fund_txs')",
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN
+                 ('wallets','chains','activity','mint_tasks','eligibility_checks','nft_cache','api_keys','pnl_scans','wallet_groups','fund_jobs','fund_txs','provider_credentials','rpc_endpoints')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 13);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn migrates_legacy_api_keys_once() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("aegis_creds_{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("creds.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(schema::SCHEMA).unwrap();
+        conn.execute(
+            "INSERT INTO api_keys(provider, key_enc, nonce, base_url)
+             VALUES ('opensea', X'0102', X'0304', 'https://api.opensea.io')",
             [],
-            |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(count, 11);
+        migrate_api_keys(&conn).unwrap();
+        let (provider, base): (String, Option<String>) = conn
+            .query_row(
+                "SELECT provider, base_url FROM provider_credentials",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(provider, "opensea");
+        assert_eq!(base.as_deref(), Some("https://api.opensea.io"));
+        // Running again must not duplicate the row.
+        migrate_api_keys(&conn).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM provider_credentials", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -356,7 +451,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             eth_rpc,
-            "https://cloudflare-eth.com",
+            "https://ethereum-rpc.publicnode.com",
             "retired eth default should refresh"
         );
         let bsc_rpc: String = conn
@@ -392,6 +487,16 @@ mod tests {
             .unwrap();
         assert_eq!(op_enabled2, 1, "prune is one-time only");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ensure_column_rejects_unsafe_identifiers_and_declarations() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(schema::SCHEMA).unwrap();
+        assert!(ensure_column(&conn, "wallets; DROP TABLE wallets", "x", "TEXT").is_err());
+        assert!(ensure_column(&conn, "wallets", "x--", "TEXT").is_err());
+        assert!(ensure_column(&conn, "wallets", "x", "TEXT; DROP TABLE wallets").is_err());
+        assert!(ensure_column(&conn, "wallets", "x", "TEXT -- comment").is_err());
     }
 }
 

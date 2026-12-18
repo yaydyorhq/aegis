@@ -28,8 +28,14 @@ pub fn parse_import(label: &str, private_key: &str) -> AppResult<NewWallet> {
     if label.trim().is_empty() {
         return Err(AppError::Invalid("label required".into()));
     }
-    let raw = private_key.trim().trim_start_matches("0x");
-    let bytes = hex::decode(raw).map_err(|_| AppError::Invalid("private key must be hex".into()))?;
+    let trimmed = private_key.trim();
+    let raw = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    let bytes = Zeroizing::new(
+        hex::decode(raw).map_err(|_| AppError::Invalid("private key must be hex".into()))?,
+    );
     if bytes.len() != 32 {
         return Err(AppError::Invalid(
             "private key must be 32 bytes (64 hex chars)".into(),

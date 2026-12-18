@@ -29,6 +29,7 @@ pub fn vault_unlock(pass: String) -> AppResult<()> {
 #[tauri::command]
 pub fn vault_lock() -> AppResult<()> {
     vault::lock()?;
+    crate::opensea::clear_sessions();
     wallet_store::log_activity("vault.lock", "Vault locked", None, true);
     Ok(())
 }
@@ -72,7 +73,9 @@ pub fn wallet_import_bulk(
 
 #[tauri::command]
 pub fn wallet_delete(id: i64) -> AppResult<()> {
-    wallet_store::delete_wallet(id)
+    wallet_store::delete_wallet(id)?;
+    crate::opensea::invalidate_session(id);
+    Ok(())
 }
 
 #[tauri::command]

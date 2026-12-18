@@ -429,7 +429,7 @@ pub async fn mint_opensea_enqueue(args: MintOpenSeaEnqueueArgs) -> AppResult<Enq
         });
     }
 
-    let client = OpenSeaClient::new()?;
+    let mut client = OpenSeaClient::new()?;
     let resolved = client
         .resolve_collection(&args.collection, Some(expected))
         .await?

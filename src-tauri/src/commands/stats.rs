@@ -112,20 +112,24 @@ pub async fn portfolio_live() -> AppResult<PortfolioLive> {
                      ci: usize,
                      wi: usize,
                      address: &str| {
-        let rpc = chain.rpc_url.clone();
+        let candidates = crate::chain::rpc_candidates(chain.chain_id, &chain.rpc_url);
         let address = address.to_string();
         set.spawn(async move {
-            let bal = match tokio::time::timeout(
-                PER_CALL_TIMEOUT,
-                crate::chain::native_balance(&rpc, &address),
-            )
-            .await
-            {
-                Ok(Ok(hex_bal)) => {
-                    U256::from_str_radix(hex_bal.trim_start_matches("0x"), 16).ok()
+            let mut bal = None;
+            for rpc in &candidates {
+                if let Ok(Ok(hex_bal)) = tokio::time::timeout(
+                    PER_CALL_TIMEOUT,
+                    crate::chain::native_balance(rpc, &address),
+                )
+                .await
+                {
+                    if let Ok(parsed) = U256::from_str_radix(hex_bal.trim_start_matches("0x"), 16)
+                    {
+                        bal = Some(parsed);
+                        break;
+                    }
                 }
-                _ => None,
-            };
+            }
             (ci, wi, bal)
         });
     };
@@ -289,7 +293,7 @@ pub fn stats_overview() -> AppResult<StatsOverview> {
                 count("SELECT COUNT(*) FROM eligibility_checks")?,
                 count("SELECT COUNT(*) FROM activity")?,
                 vault::is_unlocked().unwrap_or(false),
-                count("SELECT COUNT(*) FROM api_keys")?,
+                count("SELECT COUNT(DISTINCT provider) FROM provider_credentials WHERE enabled = 1")?,
                 wallets_total,
             ),
             payloads,
@@ -449,7 +453,7 @@ pub async fn network_overview() -> AppResult<NetworkOverview> {
         let symbol = chain.symbol.clone();
         let rpc_url = chain.rpc_url.clone();
         set.spawn(async move {
-            let eps = crate::chain::endpoint_list(&rpc_url);
+            let eps = crate::chain::rpc_candidates(chain_id, &rpc_url);
             let mut ok = 0u32;
             let mut best: Option<u64> = None;
             let mut gas: Option<f64> = None;

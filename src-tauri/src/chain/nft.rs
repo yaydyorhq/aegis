@@ -1,6 +1,21 @@
 use crate::chain;
 use crate::error::{AppError, AppResult};
 use serde::Serialize;
+use std::sync::OnceLock;
+
+static METADATA_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn metadata_client() -> &'static reqwest::Client {
+    METADATA_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .user_agent(concat!("aegis/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .expect("metadata http client")
+    })
+}
+
+type PrevNftEnrichment = (String, i64, Option<i64>, Option<i64>, Option<String>);
 
 /// ERC-721 Transfer(address,address,uint256)
 pub const ERC721_TRANSFER_TOPIC: &str =
@@ -17,6 +32,11 @@ pub struct NftItem {
     pub image: Option<String>,
     pub name: Option<String>,
     pub opensea_url: Option<String>,
+    pub standard: String,
+    pub quantity: i64,
+    pub rarity_rank: Option<i64>,
+    pub rarity_max: Option<i64>,
+    pub collection_slug: Option<String>,
     pub fetched_at: i64,
 }
 
@@ -144,7 +164,8 @@ pub async fn scan_wallet_nfts(
         .into_iter()
         .find(|c| c.chain_id == chain_id)
         .ok_or_else(|| AppError::NotFound(format!("chain {chain_id}")))?;
-    let latest = chain::block_number(&chain.rpc_url).await?;
+    let latest = chain::block_number_chain(chain_id, &chain.rpc_url).await?;
+    let candidates = chain::rpc_candidates(chain_id, &chain.rpc_url);
     // window_blocks = 0 → full history from genesis.
     let from = if window_blocks == 0 {
         0
@@ -160,8 +181,8 @@ pub async fn scan_wallet_nfts(
     let prog_total = blocks.saturating_mul(2).max(2);
     let tick_in: &(dyn Fn(u64, u64) + Sync) =
         &|done: u64, _total: u64| on_progress(done, prog_total);
-    let logs_in = chain::get_logs_adaptive(
-        &chain.rpc_url,
+    let logs_in = chain::get_logs_adaptive_candidates(
+        &candidates,
         from,
         latest,
         None,
@@ -175,8 +196,8 @@ pub async fn scan_wallet_nfts(
     .await?;
     let tick_out: &(dyn Fn(u64, u64) + Sync) =
         &|done: u64, _total: u64| on_progress(blocks + done, prog_total);
-    let logs_out = chain::get_logs_adaptive(
-        &chain.rpc_url,
+    let logs_out = chain::get_logs_adaptive_candidates(
+        &candidates,
         from,
         latest,
         None,
@@ -212,8 +233,9 @@ pub async fn scan_wallet_nfts(
     Ok(ownership_set(&events, wallet_address))
 }
 
-pub async fn token_uri(
-    rpc_url: &str,
+pub async fn token_uri_chain(
+    chain_id: i64,
+    fallback_rpc: &str,
     contract: &str,
     token_id: &str,
 ) -> AppResult<Option<String>> {
@@ -224,11 +246,14 @@ pub async fn token_uri(
         "to": contract,
         "data": data,
     });
-    let v = chain::rpc_call(rpc_url, "eth_call", serde_json::json!([call, "latest"])).await?;
-    let result = v
-        .get("result")
-        .and_then(|r| r.as_str())
-        .unwrap_or("0x");
+    let v = chain::rpc_call_chain(
+        chain_id,
+        fallback_rpc,
+        "eth_call",
+        serde_json::json!([call, "latest"]),
+    )
+    .await?;
+    let result = v.get("result").and_then(|r| r.as_str()).unwrap_or("0x");
     decode_abi_string(result)
 }
 
@@ -340,17 +365,14 @@ pub async fn fetch_metadata(uri: &str) -> AppResult<(Option<String>, Option<Stri
         }
     } else {
         let url = if let Some(rest) = uri.strip_prefix("ipfs://") {
-            format!("https://ipfs.io/ipfs/{rest}")
+            let cid = rest.strip_prefix("ipfs/").unwrap_or(rest);
+            format!("https://ipfs.io/ipfs/{cid}")
         } else if uri.starts_with("http://") || uri.starts_with("https://") {
             uri.to_string()
         } else {
             return Ok((None, None));
         };
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
-            .map_err(|e| AppError::Rpc(e.to_string()))?;
-        let resp = client
+        let resp = metadata_client()
             .get(&url)
             .send()
             .await
@@ -379,6 +401,7 @@ pub fn opensea_chain_slug(chain_id: i64) -> Option<&'static str> {
         1 => "ethereum",
         8453 => "base",
         56 => "bnb",
+        33139 => "ape_chain",
         11155111 => "sepolia",
         57073 => "ink",
         4663 => "robinhood",
@@ -388,12 +411,14 @@ pub fn opensea_chain_slug(chain_id: i64) -> Option<&'static str> {
 
 fn normalize_image(s: &str) -> String {
     if let Some(rest) = s.strip_prefix("ipfs://") {
-        format!("https://ipfs.io/ipfs/{rest}")
+        let cid = rest.strip_prefix("ipfs/").unwrap_or(rest);
+        format!("https://ipfs.io/ipfs/{cid}")
     } else {
         s.to_string()
     }
 }
 
+#[allow(dead_code)]
 pub type NftCacheRow = (
     String,
     String,
@@ -403,36 +428,174 @@ pub type NftCacheRow = (
     Option<String>,
 );
 
+#[derive(Clone, Debug)]
+pub struct NftCacheItem {
+    pub contract: String,
+    pub token_id: String,
+    pub uri: Option<String>,
+    pub image: Option<String>,
+    pub name: Option<String>,
+    pub opensea_url: Option<String>,
+    pub standard: String,
+    pub quantity: i64,
+    pub rarity_rank: Option<i64>,
+    pub rarity_max: Option<i64>,
+    pub collection_slug: Option<String>,
+}
+
+#[allow(dead_code)]
 pub fn cache_nfts(
     wallet_id: Option<i64>,
     chain_id: i64,
     items: &[NftCacheRow],
 ) -> AppResult<()> {
-    // (contract, token_id, uri, image, name)
+    let full: Vec<NftCacheItem> = items
+        .iter()
+        .map(
+            |(contract, token_id, uri, image, name, opensea_url)| NftCacheItem {
+                contract: contract.clone(),
+                token_id: token_id.clone(),
+                uri: uri.clone(),
+                image: image.clone(),
+                name: name.clone(),
+                opensea_url: opensea_url.clone(),
+                standard: "erc721".into(),
+                quantity: 1,
+                rarity_rank: None,
+                rarity_max: None,
+                collection_slug: None,
+            },
+        )
+        .collect();
+    cache_nfts_full(wallet_id, chain_id, &full)
+}
+
+pub fn cache_nfts_full(
+    wallet_id: Option<i64>,
+    chain_id: i64,
+    items: &[NftCacheItem],
+) -> AppResult<()> {
     crate::db::with_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
         let now = crate::db::now_ms();
-        for (contract, token_id, uri, image, name, opensea_url) in items {
-            // SQLite UNIQUE treats NULLs as distinct — delete matching rows first
-            // so address-only scans (wallet_id = NULL) upsert correctly.
+        for item in items {
+            let contract_low = item.contract.trim().to_ascii_lowercase();
+            // Preserve previously enriched rarity/slug/standard if not supplied.
+            let prev: Option<PrevNftEnrichment> = if wallet_id.is_none() {
+                tx.query_row(
+                    "SELECT standard, quantity, rarity_rank, rarity_max, collection_slug
+                     FROM nft_cache
+                     WHERE wallet_id IS NULL AND chain_id = ?1 AND lower(contract) = ?2 AND token_id = ?3
+                     LIMIT 1",
+                    rusqlite::params![chain_id, contract_low, item.token_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .ok()
+            } else {
+                tx.query_row(
+                    "SELECT standard, quantity, rarity_rank, rarity_max, collection_slug
+                     FROM nft_cache
+                     WHERE wallet_id IS ?1 AND chain_id = ?2 AND lower(contract) = ?3 AND token_id = ?4
+                     LIMIT 1",
+                    rusqlite::params![wallet_id, chain_id, contract_low, item.token_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .ok()
+            };
+            let standard = if item.standard.is_empty() {
+                prev.as_ref()
+                    .map(|p| p.0.clone())
+                    .unwrap_or_else(|| "erc721".into())
+            } else {
+                item.standard.clone()
+            };
+            let quantity = if item.quantity > 0 {
+                item.quantity
+            } else {
+                prev.as_ref().map(|p| p.1).unwrap_or(1)
+            };
+            let rarity_rank = item.rarity_rank.or_else(|| prev.as_ref().and_then(|p| p.2));
+            let rarity_max = item.rarity_max.or_else(|| prev.as_ref().and_then(|p| p.3));
+            let collection_slug = item
+                .collection_slug
+                .clone()
+                .or_else(|| prev.as_ref().and_then(|p| p.4.clone()));
+
             if wallet_id.is_none() {
-                conn.execute(
+                // SQLite UNIQUE treats NULLs as distinct — replace matching NULL-wallet rows cleanly.
+                tx.execute(
                     "DELETE FROM nft_cache
-                     WHERE wallet_id IS NULL AND chain_id = ?1 AND contract = ?2 AND token_id = ?3",
-                    rusqlite::params![chain_id, contract, token_id],
+                     WHERE wallet_id IS NULL AND chain_id = ?1 AND lower(contract) = ?2 AND token_id = ?3",
+                    rusqlite::params![chain_id, contract_low, item.token_id],
+                )?;
+                tx.execute(
+                    "INSERT INTO nft_cache(
+                        wallet_id, chain_id, contract, token_id, uri, image, name, opensea_url,
+                        standard, quantity, rarity_rank, rarity_max, collection_slug, fetched_at
+                     )
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+                    rusqlite::params![
+                        wallet_id,
+                        chain_id,
+                        contract_low,
+                        item.token_id,
+                        item.uri,
+                        item.image,
+                        item.name,
+                        item.opensea_url,
+                        standard,
+                        quantity,
+                        rarity_rank,
+                        rarity_max,
+                        collection_slug,
+                        now
+                    ],
                 )?;
             } else {
-                conn.execute(
+                // Remove any legacy mixed-case duplicate before upserting so row id stays stable.
+                tx.execute(
                     "DELETE FROM nft_cache
-                     WHERE wallet_id IS ?1 AND chain_id = ?2 AND contract = ?3 AND token_id = ?4",
-                    rusqlite::params![wallet_id, chain_id, contract, token_id],
+                     WHERE wallet_id = ?1 AND chain_id = ?2 AND lower(contract) = ?3
+                       AND contract != ?3 AND token_id = ?4",
+                    rusqlite::params![wallet_id, chain_id, contract_low, item.token_id],
+                )?;
+                tx.execute(
+                    "INSERT INTO nft_cache(
+                        wallet_id, chain_id, contract, token_id, uri, image, name, opensea_url,
+                        standard, quantity, rarity_rank, rarity_max, collection_slug, fetched_at
+                     )
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+                     ON CONFLICT(wallet_id, chain_id, contract, token_id) DO UPDATE SET
+                        uri = COALESCE(excluded.uri, nft_cache.uri),
+                        image = COALESCE(excluded.image, nft_cache.image),
+                        name = COALESCE(excluded.name, nft_cache.name),
+                        opensea_url = COALESCE(excluded.opensea_url, nft_cache.opensea_url),
+                        standard = excluded.standard,
+                        quantity = excluded.quantity,
+                        rarity_rank = excluded.rarity_rank,
+                        rarity_max = excluded.rarity_max,
+                        collection_slug = excluded.collection_slug,
+                        fetched_at = excluded.fetched_at",
+                    rusqlite::params![
+                        wallet_id,
+                        chain_id,
+                        contract_low,
+                        item.token_id,
+                        item.uri,
+                        item.image,
+                        item.name,
+                        item.opensea_url,
+                        standard,
+                        quantity,
+                        rarity_rank,
+                        rarity_max,
+                        collection_slug,
+                        now
+                    ],
                 )?;
             }
-            conn.execute(
-                "INSERT INTO nft_cache(wallet_id, chain_id, contract, token_id, uri, image, name, opensea_url, fetched_at)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-                rusqlite::params![wallet_id, chain_id, contract, token_id, uri, image, name, opensea_url, now],
-            )?;
         }
+        tx.commit()?;
         Ok(())
     })
 }
@@ -442,7 +605,8 @@ pub fn list_cached_nfts(wallet_id: Option<i64>) -> AppResult<Vec<NftItem>> {
         let mut out = Vec::new();
         if let Some(wid) = wallet_id {
             let mut stmt = conn.prepare(
-                "SELECT id, wallet_id, chain_id, contract, token_id, uri, image, name, opensea_url, fetched_at
+                "SELECT id, wallet_id, chain_id, contract, token_id, uri, image, name, opensea_url,
+                        standard, quantity, rarity_rank, rarity_max, collection_slug, fetched_at
                  FROM nft_cache WHERE wallet_id = ?1 ORDER BY fetched_at DESC",
             )?;
             let rows = stmt.query_map([wid], map_nft)?;
@@ -451,7 +615,8 @@ pub fn list_cached_nfts(wallet_id: Option<i64>) -> AppResult<Vec<NftItem>> {
             }
         } else {
             let mut stmt = conn.prepare(
-                "SELECT id, wallet_id, chain_id, contract, token_id, uri, image, name, opensea_url, fetched_at
+                "SELECT id, wallet_id, chain_id, contract, token_id, uri, image, name, opensea_url,
+                        standard, quantity, rarity_rank, rarity_max, collection_slug, fetched_at
                  FROM nft_cache ORDER BY fetched_at DESC",
             )?;
             let rows = stmt.query_map([], map_nft)?;
@@ -474,7 +639,14 @@ fn map_nft(r: &rusqlite::Row) -> rusqlite::Result<NftItem> {
         image: r.get(6)?,
         name: r.get(7)?,
         opensea_url: r.get(8)?,
-        fetched_at: r.get(9)?,
+        standard: r
+            .get::<_, Option<String>>(9)?
+            .unwrap_or_else(|| "erc721".into()),
+        quantity: r.get::<_, Option<i64>>(10)?.unwrap_or(1).max(1),
+        rarity_rank: r.get(11)?,
+        rarity_max: r.get(12)?,
+        collection_slug: r.get(13)?,
+        fetched_at: r.get(14)?,
     })
 }
 
@@ -573,7 +745,20 @@ mod tests {
             "https://opensea.io/assets/robinhood/0xeac615689797a29394318004d0d27ff82eaa643b/4301"
         );
         assert_eq!(opensea_chain_slug(4663), Some("robinhood"));
+        assert_eq!(opensea_chain_slug(33139), Some("ape_chain"));
         assert_eq!(opensea_chain_slug(1), Some("ethereum"));
         assert_eq!(opensea_chain_slug(999999), None);
+    }
+
+    #[test]
+    fn normalize_image_strips_duplicate_ipfs_prefix() {
+        assert_eq!(
+            normalize_image("ipfs://ipfs/QmCid123/1.png"),
+            "https://ipfs.io/ipfs/QmCid123/1.png"
+        );
+        assert_eq!(
+            normalize_image("ipfs://QmCid123/1.png"),
+            "https://ipfs.io/ipfs/QmCid123/1.png"
+        );
     }
 }

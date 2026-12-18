@@ -31,11 +31,16 @@ pub async fn eligibility_run(
             )));
         }
     };
-    let drop = eligibility::fetch_drop_or_none(&chain.rpc_url, &collection).await;
+    let rpc = crate::chain::rpc_candidates(chain.chain_id, &chain.rpc_url)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| chain.rpc_url.clone());
+    let drop = eligibility::fetch_drop_or_none(&rpc, &collection).await;
     let drop_ref = drop.as_ref();
     let expected_network = u64::try_from(chain.chain_id).unwrap_or(0);
 
-    for id in wallet_ids {
+    let mut seen = std::collections::HashSet::new();
+    for id in wallet_ids.into_iter().filter(|id| seen.insert(*id)) {
         let w = match wallet_store::get_wallet(id) {
             Ok(w) => w,
             Err(e) => {
@@ -103,7 +108,7 @@ pub async fn eligibility_run(
             continue;
         }
 
-        match eligibility::check_eligibility(&chain.rpc_url, &w.address, &collection, drop_ref)
+        match eligibility::check_eligibility(&rpc, &w.address, &collection, drop_ref)
             .await
         {
             Ok((eligible, detail)) => {
@@ -226,7 +231,11 @@ pub async fn eligibility_matrix_run(
         .ok_or_else(|| crate::error::AppError::NotFound(format!("chain {chain_id}")))?;
 
     let expected_network = u64::try_from(chain.chain_id).unwrap_or(0);
-    let drop = crate::chain::eligibility::fetch_drop_or_none(&chain.rpc_url, &collection).await;
+    let rpc = crate::chain::rpc_candidates(chain.chain_id, &chain.rpc_url)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| chain.rpc_url.clone());
+    let drop = crate::chain::eligibility::fetch_drop_or_none(&rpc, &collection).await;
     let drop_ref = drop.as_ref();
     let vault_ok = crate::vault::is_unlocked().unwrap_or(false);
 
@@ -235,6 +244,11 @@ pub async fn eligibility_matrix_run(
     let mut stage_names: Vec<String> = Vec::new();
     let mut rows: Vec<StageMatrixRow> = Vec::new();
 
+    let mut seen = std::collections::HashSet::new();
+    let wallet_ids: Vec<i64> = wallet_ids
+        .into_iter()
+        .filter(|id| seen.insert(*id))
+        .collect();
     for id in &wallet_ids {
         let w = match wallet_store::get_wallet(*id) {
             Ok(w) => w,
@@ -302,7 +316,7 @@ pub async fn eligibility_matrix_run(
         // ── Path B: SeaDrop / on-chain fallback ─────────────────────
         if stage_cells.is_none() {
             match crate::chain::eligibility::check_eligibility(
-                &chain.rpc_url,
+                &rpc,
                 &w.address,
                 &collection,
                 drop_ref,

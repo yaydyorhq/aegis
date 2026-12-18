@@ -1,11 +1,11 @@
-/// Comprehensive E2E integration tests — vault → wallet → groups → API keys →
-/// fund math → chain seed → mint pipeline.  Covers the full user lifecycle
-/// and edge cases found during audit (H01–H03, M01–M07).
-///
-/// IMPORTANT: The vault + DB are process-global singletons (OnceLock).  Tests
-/// cannot start with a truly fresh vault after the first test runs.  Each test
-/// uses `ensure_unlocked()` to guarantee the vault is accessible, and
-/// `export_passphrase()` to find the correct passphrase for export operations.
+//! Comprehensive E2E integration tests — vault → wallet → groups → API keys →
+//! fund math → chain seed → mint pipeline.  Covers the full user lifecycle
+//! and edge cases found during audit (H01–H03, M01–M07).
+//!
+//! IMPORTANT: The vault + DB are process-global singletons (OnceLock).  Tests
+//! cannot start with a truly fresh vault after the first test runs.  Each test
+//! uses `ensure_unlocked()` to guarantee the vault is accessible, and
+//! `export_passphrase()` to find the correct passphrase for export operations.
 
 #[cfg(test)]
 mod e2e_integration {
@@ -101,7 +101,7 @@ mod e2e_integration {
         // Encrypt + decrypt roundtrip while unlocked
         let (nonce, ct) = vault::encrypt(b"secret-ephemeral-data").unwrap();
         let pt = vault::decrypt(&nonce, &ct).unwrap();
-        assert_eq!(pt, b"secret-ephemeral-data");
+        assert_eq!(pt.as_slice(), b"secret-ephemeral-data");
 
         // Lock vault — encrypt/decrypt must fail
         vault::lock().unwrap();
@@ -120,7 +120,7 @@ mod e2e_integration {
 
         // Decrypt still works after re-unlock
         let pt2 = vault::decrypt(&nonce, &ct).unwrap();
-        assert_eq!(pt2, b"secret-ephemeral-data");
+        assert_eq!(pt2.as_slice(), b"secret-ephemeral-data");
 
         // Wrong passphrase fails
         vault::lock().unwrap();
@@ -855,8 +855,6 @@ mod e2e_integration {
         }
     }
 
-    /// Same test but with raw HEX calldata mode (HEX checkbox on).
-   
     /// Reproduce Aegis UI code path: function mode vs HEX mode.
     #[test]
     fn e2e_aegis_ui_public_mint_path() {
@@ -941,7 +939,7 @@ mod e2e_integration {
 
         let w = wallet_store::create_wallet("hexraw-w", None).unwrap();
         // Pre-build calldata with the actual address
-        let raw_cd = format!("0x6a627842{}", &w.address[2..].to_lowercase());
+        let raw_cd = format!("0x6a627842{}", w.address[2..].to_lowercase());
 
         let task = mint::enqueue(EnqueueArgs {
             wallet_id: w.id,

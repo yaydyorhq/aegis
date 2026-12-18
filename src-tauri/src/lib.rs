@@ -1,16 +1,22 @@
 mod chain;
 mod collection_pnl;
 mod commands;
+mod credentials;
 mod db;
 #[cfg(test)]
 mod e2e_integration_tests;
 mod error;
 mod fund;
+mod instant_sell;
+mod listing;
 mod logging;
 mod mint;
 mod nonce;
 mod opensea;
 mod pnl;
+mod seaport;
+mod swap;
+mod transfer;
 mod vault;
 mod wallet;
 mod wallet_store;
@@ -190,8 +196,15 @@ pub fn run() {
             commands::chains::chain_delete,
             commands::chains::chain_test,
             commands::chains::chain_probe,
+            commands::chains::rpc_endpoint_list,
+            commands::chains::rpc_endpoint_add,
+            commands::chains::rpc_endpoint_delete,
+            commands::chains::rpc_endpoint_set_enabled,
+            commands::chains::rpc_endpoint_probe,
             // nft + gallery
             commands::nft::nft_scan,
+            commands::nft::nft_sync_opensea,
+            commands::nft::nft_enrich_rarity,
             commands::nft::gallery_list,
             commands::nft::nft_metadata,
             // eligibility
@@ -213,6 +226,27 @@ pub fn run() {
             commands::mint::mint_allowlist_parse,
             commands::mint::mint_allowlist_match,
             commands::mint::mint_encode_calldata,
+            // nft transfers
+            commands::transfer::transfer_list,
+            commands::transfer::transfer_enqueue,
+            commands::transfer::transfer_cancel,
+            commands::transfer::transfer_retry,
+            // seaport listings + instant sell + swap
+            commands::listing::listing_prepare,
+            commands::listing::listing_approve,
+            commands::listing::listing_submit,
+            commands::listing::approval_list,
+            commands::instant_sell::instant_sell_prepare,
+            commands::instant_sell::instant_sell_approve,
+            commands::instant_sell::instant_sell_submit,
+            commands::instant_sell::instant_sell_list,
+            commands::swap::swap_assets,
+            commands::swap::swap_resolve_token,
+            commands::swap::swap_balances,
+            commands::swap::swap_quote,
+            commands::swap::swap_enqueue,
+            commands::swap::swap_list,
+            commands::swap::swap_status,
             // funds (disperse / consolidate)
             commands::fund::funds_preview,
             commands::fund::funds_start,
@@ -235,13 +269,22 @@ pub fn run() {
             commands::api_keys::api_key_set,
             commands::api_keys::api_key_list,
             commands::api_keys::api_key_delete,
+            commands::api_keys::credential_list,
+            commands::api_keys::credential_add,
+            commands::api_keys::credential_set_enabled,
+            commands::api_keys::credential_delete,
+            commands::api_keys::credential_probe,
+            commands::api_keys::credential_reorder,
             // pnl
             commands::pnl::pnl_scan,
             commands::pnl::pnl_last_scan,
             commands::pnl::pnl_history,
             commands::pnl::collection_pnl_scan,
-commands::pnl::collection_pnl_last,
-commands::pnl::collection_pnl_history,
+            commands::pnl::collection_pnl_last,
+            commands::pnl::collection_pnl_history,
+            commands::pnl::collection_pnl_records,
+            commands::pnl::collection_pnl_delete,
+            commands::pnl::eth_usdt_quote,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

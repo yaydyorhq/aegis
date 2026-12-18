@@ -777,7 +777,7 @@ async fn opensea_floor(slug: &str) -> Option<U256> {
     let client = builder.build().ok()?;
     let v: serde_json::Value = client.get(&url).send().await.ok()?.json().await.ok()?;
     let f = v.pointer("/total/floor_price")?.as_f64()?;
-    if !f.is_finite() || f < 0.0 || f > 1_000_000.0 {
+    if !f.is_finite() || !(0.0..=1_000_000.0).contains(&f) {
         return None;
     }
     Some(U256::from((f * 1e18).round() as u128))
@@ -1329,10 +1329,10 @@ mod tests {
         assert_eq!(acc.bought, 1);
         assert_eq!(acc.sold, 1);
         assert_eq!(acc.spent, eth(1) / U256::from(10));
-        assert_eq!(acc.gas, U256::from(3500_000_000_000_000u64));
+        assert_eq!(acc.gas, U256::from(3_500_000_000_000_000_u64));
         assert_eq!(acc.realized, {
             let p = eth(1) / U256::from(5);
-            (u256_to_u128(p) as i128) - 0
+            u256_to_u128(p) as i128
         });
         assert!(acc.held.contains("2"));
         assert!(!acc.held.contains("1"));

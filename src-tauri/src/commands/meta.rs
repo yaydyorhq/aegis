@@ -2,7 +2,13 @@ use crate::error::AppResult;
 
 #[tauri::command]
 pub fn meta_get(key: String) -> AppResult<Option<String>> {
-    crate::db::meta_get(&key)
+    // Never expose internal vault salt/verifier material to the frontend.
+    match key.as_str() {
+        "vault_salt" | "vault_verifier" => Err(crate::error::AppError::Invalid(format!(
+            "restricted meta key: {key}"
+        ))),
+        _ => crate::db::meta_get(&key),
+    }
 }
 
 #[tauri::command]

@@ -41,6 +41,33 @@ CREATE TABLE IF NOT EXISTS api_keys(
   base_url TEXT
 );
 
+CREATE TABLE IF NOT EXISTS provider_credentials(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  provider TEXT NOT NULL,
+  label TEXT NOT NULL DEFAULT '',
+  key_enc BLOB NOT NULL,
+  nonce BLOB NOT NULL,
+  base_url TEXT,
+  sort INTEGER NOT NULL DEFAULT 0,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  created_at INTEGER NOT NULL,
+  last_used_at INTEGER,
+  last_error TEXT
+);
+
+CREATE TABLE IF NOT EXISTS rpc_endpoints(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  chain_id INTEGER NOT NULL,
+  url TEXT NOT NULL,
+  label TEXT NOT NULL DEFAULT '',
+  sort INTEGER NOT NULL DEFAULT 0,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  last_ok INTEGER,
+  last_latency_ms INTEGER,
+  last_probe_at INTEGER,
+  UNIQUE(chain_id, url)
+);
+
 CREATE TABLE IF NOT EXISTS mint_tasks(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   chain_id INTEGER NOT NULL,
@@ -72,7 +99,8 @@ CREATE TABLE IF NOT EXISTS mint_tasks(
   prev_tx_hash TEXT,
   bump_count INTEGER NOT NULL DEFAULT 0,
   tx_nonce INTEGER,
-  retry_until INTEGER
+  retry_until INTEGER,
+  kind TEXT NOT NULL DEFAULT 'mint'
 );
 
 CREATE TABLE IF NOT EXISTS eligibility_checks(
@@ -116,6 +144,11 @@ CREATE TABLE IF NOT EXISTS nft_cache(
   image TEXT,
   name TEXT,
   opensea_url TEXT,
+  standard TEXT NOT NULL DEFAULT 'erc721',
+  quantity INTEGER NOT NULL DEFAULT 1,
+  rarity_rank INTEGER,
+  rarity_max INTEGER,
+  collection_slug TEXT,
   fetched_at INTEGER NOT NULL,
   UNIQUE(wallet_id, chain_id, contract, token_id)
 );
@@ -176,13 +209,18 @@ CREATE INDEX IF NOT EXISTS idx_nft_wallet ON nft_cache(wallet_id, chain_id);
 CREATE INDEX IF NOT EXISTS idx_elig_checked ON eligibility_checks(checked_at DESC);
 CREATE INDEX IF NOT EXISTS idx_fund_txs_job ON fund_txs(job_id, seq);
 CREATE INDEX IF NOT EXISTS idx_fund_jobs_status ON fund_jobs(status);
+CREATE INDEX IF NOT EXISTS idx_credentials_provider
+  ON provider_credentials(provider, enabled, sort, id);
+CREATE INDEX IF NOT EXISTS idx_rpc_endpoints_chain
+  ON rpc_endpoints(chain_id, enabled, sort, id);
 "#;
 
 /// Curated default set. Extra chains can be added later via Settings.
 pub const DEFAULT_CHAINS: &[(&str, i64, &str, &str, &str)] = &[
-    ("Ethereum", 1, "https://cloudflare-eth.com", "ETH", "https://etherscan.io"),
+    ("Ethereum", 1, "https://ethereum-rpc.publicnode.com", "ETH", "https://etherscan.io"),
     ("BNB Chain", 56, "https://bsc.meowrpc.com", "BNB", "https://bscscan.com"),
     ("Base", 8453, "https://mainnet.base.org", "ETH", "https://basescan.org"),
+    ("ApeChain", 33139, "https://rpc.apechain.com/http", "APE", "https://apescan.io"),
     ("Ink", 57073, "https://rpc-gel.inkonchain.com", "ETH", "https://explorer.inkonchain.com"),
     (
         "Robinhood Chain",
@@ -215,7 +253,7 @@ pub const REMOVED_DEFAULT_CHAIN_IDS: &[i64] = &[
 /// User-customized URLs are never overwritten. Only chains still present
 /// in `DEFAULT_CHAINS` may appear here.
 pub const RETIRED_DEFAULT_RPCS: &[(i64, &[&str])] = &[
-    (1, &["https://eth.llamarpc.com"]),
+    (1, &["https://eth.llamarpc.com", "https://cloudflare-eth.com"]),
     (
         56,
         &[
@@ -226,6 +264,7 @@ pub const RETIRED_DEFAULT_RPCS: &[(i64, &[&str])] = &[
     (
         11155111,
         &[
+            "rpc.sepolia.org",
             "https://rpc.sepolia.org",
             "https://ethereum-sepolia-rpc.publicnode.com",
             "https://ethereum-sepolia.publicnode.com",

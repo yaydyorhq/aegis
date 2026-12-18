@@ -2,7 +2,6 @@ use crate::db;
 use crate::error::{AppError, AppResult};
 use aes_gcm::aead::{Aead, KeyInit, OsRng as AeadOsRng};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
-use argon2::password_hash::{PasswordHasher, SaltString};
 use argon2::Argon2;
 use once_cell::sync::OnceCell;
 use rand::RngCore;
@@ -91,17 +90,10 @@ fn set_meta(key: &str, value: &str) -> AppResult<()> {
 }
 
 fn derive_dek(pass: &str, salt: &[u8]) -> AppResult<Zeroizing<[u8; 32]>> {
-    let salt_str = SaltString::encode_b64(salt).map_err(|e| AppError::Crypto(e.to_string()))?;
-    let hash = Argon2::default()
-        .hash_password(pass.as_bytes(), &salt_str)
-        .map_err(|e| AppError::Crypto(e.to_string()))?;
-    let hash_bytes = hash
-        .hash
-        .ok_or_else(|| AppError::Crypto("missing hash".into()))?;
-    let raw = hash_bytes.as_bytes();
     let mut dek = Zeroizing::new([0u8; 32]);
-    let n = raw.len().min(32);
-    dek[..n].copy_from_slice(&raw[..n]);
+    Argon2::default()
+        .hash_password_into(pass.as_bytes(), salt, dek.as_mut())
+        .map_err(|e| AppError::Crypto(e.to_string()))?;
     Ok(dek)
 }
 
@@ -217,7 +209,7 @@ pub fn encrypt(pt: &[u8]) -> AppResult<(Vec<u8>, Vec<u8>)> {
     Ok((nonce.to_vec(), ct))
 }
 
-pub fn decrypt(nonce: &[u8], ct: &[u8]) -> AppResult<Vec<u8>> {
+pub fn decrypt(nonce: &[u8], ct: &[u8]) -> AppResult<Zeroizing<Vec<u8>>> {
     let key = dek()?;
     if nonce.len() != NONCE_LEN {
         return Err(AppError::Crypto("bad nonce".into()));
@@ -225,6 +217,7 @@ pub fn decrypt(nonce: &[u8], ct: &[u8]) -> AppResult<Vec<u8>> {
     let cipher = cipher_from(&key);
     cipher
         .decrypt(Nonce::from_slice(nonce), ct)
+        .map(Zeroizing::new)
         .map_err(|_| AppError::Crypto("decrypt failed".into()))
 }
 
@@ -280,7 +273,20 @@ mod tests {
         }
         let (n, c) = encrypt(b"secret-key-material").unwrap();
         let pt = decrypt(&n, &c).unwrap();
-        assert_eq!(pt, b"secret-key-material");
+        assert_eq!(pt.as_slice(), b"secret-key-material");
+    }
+
+    #[test]
+    fn derive_dek_matches_legacy_phc_output() {
+        use argon2::password_hash::{PasswordHasher, SaltString};
+        let salt = [7u8; SALT_LEN];
+        let pass = "correct-horse-battery-staple";
+        let direct = derive_dek(pass, &salt).unwrap();
+        let salt_str = SaltString::encode_b64(&salt).unwrap();
+        let phc = Argon2::default()
+            .hash_password(pass.as_bytes(), &salt_str)
+            .unwrap();
+        assert_eq!(direct.as_slice(), phc.hash.unwrap().as_bytes());
     }
 
     #[test]

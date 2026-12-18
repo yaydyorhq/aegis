@@ -328,7 +328,7 @@ mod tests {
         ];
         for (sig, expected) in cases {
             let h = alloy::primitives::keccak256(sig.as_bytes());
-            let got = format!("0x{}", &hex::encode(&h[..4]));
+            let got = format!("0x{}", hex::encode(&h[..4]));
             assert_eq!(got, expected, "selector mismatch for {sig}");
         }
     }

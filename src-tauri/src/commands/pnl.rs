@@ -162,3 +162,215 @@ pub fn collection_pnl_history(limit: Option<u32>) -> AppResult<Vec<CollectionPnl
     out.reverse();
     Ok(out)
 }
+
+#[derive(serde::Serialize)]
+pub struct CollectionPnlRecordRow {
+    pub id: i64,
+    pub contract: String,
+    pub chain_id: i64,
+    pub scanned_at: i64,
+    pub result: collection_pnl::CollectionPnlResult,
+}
+
+/// Full list of persisted Collection PnL scan records (newest first) for Monthly & Lifetime PnL views.
+#[tauri::command]
+pub fn collection_pnl_records(limit: Option<u32>) -> AppResult<Vec<CollectionPnlRecordRow>> {
+    let lim = limit.unwrap_or(500).min(2000);
+    let rows_raw: Vec<(i64, String, i64, String, i64)> = crate::db::with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT id, contract, chain_id, payload, scanned_at
+             FROM collection_pnl_scans
+             ORDER BY scanned_at DESC, id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([lim], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    })?;
+    let mut out = Vec::with_capacity(rows_raw.len());
+    for (id, contract, chain_id, payload, scanned_at) in rows_raw {
+        if let Ok(result) = serde_json::from_str::<collection_pnl::CollectionPnlResult>(&payload) {
+            out.push(CollectionPnlRecordRow {
+                id,
+                contract,
+                chain_id,
+                scanned_at,
+                result,
+            });
+        }
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+pub fn collection_pnl_delete(id: i64) -> AppResult<()> {
+    crate::db::with_conn(|conn| {
+        conn.execute("DELETE FROM collection_pnl_scans WHERE id = ?1", [id])?;
+        Ok(())
+    })
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct EthUsdtQuote {
+    pub price: f64,
+    pub updated_at: String,
+    pub source: String,
+    pub fetched_at_ms: i64,
+}
+
+static ETH_QUOTE_CACHE: once_cell::sync::Lazy<std::sync::Mutex<Option<EthUsdtQuote>>> =
+    once_cell::sync::Lazy::new(|| std::sync::Mutex::new(None));
+
+const QUOTE_TTL_MS: i64 = 60_000;
+const CMC_CONVERSION_URL: &str =
+    "https://pro-api.coinmarketcap.com/v2/tools/price-conversion?amount=1&id=1027&convert=USDT";
+
+#[tauri::command]
+pub async fn eth_usdt_quote(probe: Option<bool>) -> AppResult<EthUsdtQuote> {
+    let is_probe = probe.unwrap_or(false);
+    let now = crate::db::now_ms();
+    if !is_probe {
+        if let Ok(guard) = ETH_QUOTE_CACHE.lock() {
+            if let Some(cached) = guard.as_ref() {
+                if now.saturating_sub(cached.fetched_at_ms) < QUOTE_TTL_MS {
+                    return Ok(cached.clone());
+                }
+            }
+        }
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(12))
+        .user_agent("Aegis/0.2")
+        .build()
+        .map_err(|e| crate::error::AppError::Other(format!("http client: {e}")))?;
+
+    let pool = crate::credentials::KeyPool::load("coinmarketcap");
+    let mut cmc_candidates: Vec<(Option<i64>, zeroize::Zeroizing<String>)> = Vec::new();
+    for _ in 0..pool.len() {
+        if let Some(entry) = pool.current() {
+            cmc_candidates.push((Some(entry.id), entry.key.clone()));
+            pool.rotate();
+        }
+    }
+    if cmc_candidates.is_empty() {
+        if let Ok(env_key) = std::env::var("CMC_API_KEY") {
+            let trimmed = env_key.trim().to_string();
+            if !trimmed.is_empty() {
+                cmc_candidates.push((None, zeroize::Zeroizing::new(trimmed)));
+            }
+        }
+    }
+
+    let mut last_cmc_err: Option<String> = None;
+    for (cred_id, key) in cmc_candidates {
+        let resp = match client
+            .get(CMC_CONVERSION_URL)
+            .header("Accept", "application/json")
+            .header("X-CMC_PRO_API_KEY", key.as_str())
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = format!("CoinMarketCap transport: {e}");
+                if let Some(id) = cred_id {
+                    pool.mark_error(id, &msg);
+                }
+                last_cmc_err = Some(msg);
+                continue;
+            }
+        };
+        let status = resp.status().as_u16();
+        let body: serde_json::Value = match resp.json().await {
+            Ok(b) => b,
+            Err(e) => {
+                let msg = format!("CoinMarketCap decode: {e}");
+                if let Some(id) = cred_id {
+                    pool.mark_error(id, &msg);
+                }
+                last_cmc_err = Some(msg);
+                continue;
+            }
+        };
+        if !(200..300).contains(&status) {
+            let msg = body
+                .pointer("/status/error_message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("CoinMarketCap HTTP error");
+            let full = format!("CoinMarketCap HTTP {status}: {msg}");
+            if let Some(id) = cred_id {
+                pool.mark_error(id, &full);
+            }
+            last_cmc_err = Some(full);
+            continue;
+        }
+        let quote_node = body
+            .get("data")
+            .and_then(|d| if d.is_array() { d.get(0) } else { Some(d) })
+            .and_then(|d| d.pointer("/quote/USDT"));
+        let Some(price) = quote_node
+            .and_then(|q| q.get("price"))
+            .and_then(|v| v.as_f64())
+            .filter(|p| p.is_finite() && *p > 0.0)
+        else {
+            last_cmc_err =
+                Some("CoinMarketCap response did not include a valid ETH/USDT price".into());
+            continue;
+        };
+        let updated_at = quote_node
+            .and_then(|q| q.get("last_updated"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
+        if let Some(id) = cred_id {
+            pool.mark_used(id);
+        }
+        let quote = EthUsdtQuote {
+            price,
+            updated_at,
+            source: "coinmarketcap".into(),
+            fetched_at_ms: now,
+        };
+        if let Ok(mut guard) = ETH_QUOTE_CACHE.lock() {
+            *guard = Some(quote.clone());
+        }
+        return Ok(quote);
+    }
+
+    // Public spot fallback when no CoinMarketCap key is configured or all CMC keys failed
+    if let Ok(resp) = client
+        .get("https://api.coinbase.com/v2/prices/ETH-USD/spot")
+        .send()
+        .await
+    {
+        if let Ok(body) = resp.json::<serde_json::Value>().await {
+            if let Some(price) = body
+                .pointer("/data/amount")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|p| p.is_finite() && *p > 0.0)
+            {
+                let quote = EthUsdtQuote {
+                    price,
+                    updated_at: chrono::Utc::now().to_rfc3339(),
+                    source: "coinbase".into(),
+                    fetched_at_ms: now,
+                };
+                if let Ok(mut guard) = ETH_QUOTE_CACHE.lock() {
+                    *guard = Some(quote.clone());
+                }
+                return Ok(quote);
+            }
+        }
+    }
+
+    Err(crate::error::AppError::Other(last_cmc_err.unwrap_or_else(
+        || "Configure a CoinMarketCap API key in API Keys for ETH/USDT pricing".into(),
+    )))
+}

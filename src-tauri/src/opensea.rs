@@ -1,3 +1,4 @@
+use crate::credentials::KeyPool;
 use crate::error::{AppError, AppResult};
 use crate::wallet;
 use alloy::primitives::Address;
@@ -12,6 +13,7 @@ use std::time::Duration;
 
 const SITE_URL: &str = "https://opensea.io";
 const GRAPHQL_URL: &str = "https://gql.opensea.io/graphql";
+const REST_URL: &str = "https://api.opensea.io/api/v2";
 const APP_ID: &str = "os2-web";
 const ELIGIBILITY_PERSISTED_QUERY_HASH: &str =
     "e1b54354df0d26d39c6b81429bd5e5d37749eaa4bdc027f987128f8c1e7d2308";
@@ -468,34 +470,212 @@ pub struct OpenSeaMintPlan {
 pub struct OpenSeaClient {
     client: reqwest::Client,
     jar: Arc<Jar>,
+    pool: Arc<KeyPool>,
+}
+
+/// SIWE sessions are wallet-bound and chain-bound. Re-authenticating for every
+/// eligibility check (and every fire-time retry) burns the launch window on
+/// nonce + signature roundtrips; keep the cookie jar warm instead.
+struct CachedSession {
+    client: reqwest::Client,
+    jar: Arc<Jar>,
+    created_at_ms: i64,
+}
+
+const SESSION_TTL_MS: i64 = 20 * 60 * 1000;
+
+static SESSIONS: once_cell::sync::Lazy<Mutex<HashMap<(i64, u64), CachedSession>>> =
+    once_cell::sync::Lazy::new(|| Mutex::new(HashMap::new()));
+
+fn session_get(wallet_id: i64, chain_id: u64) -> Option<(reqwest::Client, Arc<Jar>)> {
+    let mut cache = lock_times(&SESSIONS);
+    let entry = cache.get(&(wallet_id, chain_id))?;
+    if crate::db::now_ms().saturating_sub(entry.created_at_ms) > SESSION_TTL_MS {
+        cache.remove(&(wallet_id, chain_id));
+        return None;
+    }
+    Some((entry.client.clone(), entry.jar.clone()))
+}
+
+fn session_put(wallet_id: i64, chain_id: u64, client: reqwest::Client, jar: Arc<Jar>) {
+    lock_times(&SESSIONS).insert(
+        (wallet_id, chain_id),
+        CachedSession {
+            client,
+            jar,
+            created_at_ms: crate::db::now_ms(),
+        },
+    );
+}
+
+pub fn invalidate_session(wallet_id: i64) {
+    lock_times(&SESSIONS).retain(|(id, _), _| *id != wallet_id);
+}
+
+pub fn clear_sessions() {
+    lock_times(&SESSIONS).clear();
+}
+
+fn build_client(jar: Arc<Jar>) -> AppResult<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .cookie_provider(jar)
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent("Aegis/0.1")
+        .build()
+        .map_err(|_| os_err("http client"))
+}
+
+fn retry_after_secs(resp: &reqwest::Response) -> Option<u64> {
+    resp.headers()
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+fn is_auth_error(e: &AppError) -> bool {
+    let msg = e.to_string().to_ascii_lowercase();
+    msg.contains("authentication required")
+        || msg.contains("http 401")
+        || msg.contains("http 403")
+        || msg.contains("session wallet mismatch")
 }
 
 impl OpenSeaClient {
     pub fn new() -> AppResult<Self> {
         let jar = Arc::new(Jar::default());
-        let mut builder = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .cookie_provider(jar.clone())
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent("Aegis/0.1");
-        // Stored key (API Settings, provider "opensea") rides every request —
-        // raises rate limits and unlocks the v2 stats endpoints. Locked vault
-        // or no key → anonymous, same as before.
-        if let Some(key) = crate::commands::api_keys::lookup("opensea") {
-            if let Ok(value) = reqwest::header::HeaderValue::from_str(&key) {
-                let mut headers = reqwest::header::HeaderMap::new();
-                headers.insert("X-API-KEY", value);
-                builder = builder.default_headers(headers);
+        let client = build_client(jar.clone())?;
+        Ok(Self {
+            client,
+            jar,
+            pool: KeyPool::load("opensea"),
+        })
+    }
+
+    /// Execute a request with the current credential. A key-level rejection
+    /// rotates to the next enabled key (401/403, or 429 without a usable
+    /// Retry-After) and retries, so one exhausted key no longer fails a whole
+    /// eligibility sweep. A 429 that carries Retry-After waits briefly on the
+    /// same key first — rotating on a per-second limit just burns keys.
+    async fn send(&self, req: reqwest::Request) -> AppResult<reqwest::Response> {
+        let max_attempts = self.pool.len().clamp(1, 4).max(2) as u32;
+        let mut attempt = 0u32;
+        loop {
+            let mut attempt_req = req
+                .try_clone()
+                .ok_or_else(|| os_err("request body not cloneable"))?;
+            let current = self
+                .pool
+                .current()
+                .map(|e| (e.id, e.key.as_str().to_string()));
+            if let Some((_, key)) = &current {
+                let value = reqwest::header::HeaderValue::from_str(key)
+                    .map_err(|_| os_err("invalid api key header"))?;
+                attempt_req.headers_mut().insert("X-API-KEY", value);
             }
+            let resp = self
+                .client
+                .execute(attempt_req)
+                .await
+                .map_err(|_| os_err("transport"))?;
+            let status = resp.status().as_u16();
+
+            if status == 429 {
+                if let Some(secs) = retry_after_secs(&resp) {
+                    if attempt + 1 < max_attempts {
+                        tokio::time::sleep(Duration::from_millis(secs.min(2) * 1000)).await;
+                        attempt += 1;
+                        continue;
+                    }
+                }
+            }
+
+            if (500..600).contains(&status) && attempt + 1 < max_attempts {
+                tokio::time::sleep(Duration::from_millis(200 * (u64::from(attempt) + 1))).await;
+                attempt += 1;
+                continue;
+            }
+
+            let key_retryable = matches!(status, 401 | 403 | 429);
+            if key_retryable && self.pool.len() > 1 && attempt + 1 < max_attempts {
+                if let Some((id, _)) = &current {
+                    self.pool.mark_error(*id, &format!("HTTP {status}"));
+                }
+                self.pool.rotate();
+                attempt += 1;
+                continue;
+            }
+
+            if resp.status().is_success() {
+                if let Some((id, _)) = &current {
+                    self.pool.mark_used(*id);
+                }
+                self.pool.rotate();
+            }
+            return Ok(resp);
         }
-        let client = builder
-            .build()
-            .map_err(|_| os_err("http client"))?;
-        Ok(Self { client, jar })
     }
 
     fn collection_referer(&self, slug: &str) -> AppResult<Url> {
         collection_url(slug)
+    }
+
+    pub async fn rest_get_json(&self, path: &str) -> AppResult<serde_json::Value> {
+        let req = self
+            .client
+            .get(format!("{REST_URL}{path}"))
+            .header(ACCEPT, "application/json")
+            .build()
+            .map_err(|_| os_err("rest get build"))?;
+        self.rest_send(req).await
+    }
+
+    pub async fn rest_get_json_query(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> AppResult<serde_json::Value> {
+        let mut url =
+            Url::parse(&format!("{REST_URL}{path}")).map_err(|_| os_err("rest get url"))?;
+        url.query_pairs_mut().extend_pairs(query);
+        let req = self
+            .client
+            .get(url)
+            .header(ACCEPT, "application/json")
+            .build()
+            .map_err(|_| os_err("rest get build"))?;
+        self.rest_send(req).await
+    }
+
+    pub async fn rest_post_json(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> AppResult<serde_json::Value> {
+        let req = self
+            .client
+            .post(format!("{REST_URL}{path}"))
+            .header(ACCEPT, "application/json")
+            .json(body)
+            .build()
+            .map_err(|_| os_err("rest post build"))?;
+        self.rest_send(req).await
+    }
+
+    async fn rest_send(&self, req: reqwest::Request) -> AppResult<serde_json::Value> {
+        let resp = self.send(req).await?;
+        let status = resp.status().as_u16();
+        let text = limited_text(resp, GQL_LIMIT).await?;
+        if !(200..300).contains(&status) {
+            return Err(os_err(format!(
+                "http {status}: {}",
+                rest_error_detail(&text)
+            )));
+        }
+        serde_json::from_str(&text).map_err(|_| os_err("rest response decode"))
     }
 
     pub async fn resolve_collection(
@@ -513,7 +693,7 @@ impl OpenSeaClient {
             query: COLLECTION_SEARCH_QUERY,
             variables: &variables,
         };
-        let resp = self
+        let req = self
             .client
             .post(GRAPHQL_URL)
             .header(ACCEPT, "application/json")
@@ -521,9 +701,9 @@ impl OpenSeaClient {
             .header(REFERER, origin())
             .header("x-app-id", APP_ID)
             .json(&body)
-            .send()
-            .await
-            .map_err(|_| os_err("collection search transport"))?;
+            .build()
+            .map_err(|_| os_err("collection search build"))?;
+        let resp = self.send(req).await?;
         check_status(resp.status().as_u16())?;
         let text = limited_text(resp, GQL_LIMIT).await?;
         let envelope: GraphQlEnvelope<CollectionSearchData> =
@@ -609,30 +789,29 @@ impl OpenSeaClient {
         let url = parse_url(SITE_URL)?
             .join("/__api/auth/siwe/nonce")
             .map_err(|_| os_err("nonce url"))?;
-        let resp = self
+        let req = self
             .client
             .post(url)
             .header(ORIGIN, origin())
             .header(REFERER, referer.as_str())
-            .send()
-            .await
-            .map_err(|_| os_err("nonce transport"))?;
+            .build()
+            .map_err(|_| os_err("nonce build"))?;
+        let resp = self.send(req).await?;
         if !resp.status().is_success() {
             return Err(os_err(format!("nonce http {}", resp.status().as_u16())));
         }
         let text = limited_text(resp, NONCE_LIMIT).await?;
-        let parsed: NonceResponse = serde_json::from_str(&text).map_err(|_| os_err("nonce decode"))?;
+        let parsed: NonceResponse =
+            serde_json::from_str(&text).map_err(|_| os_err("nonce decode"))?;
         let nonce = parsed.nonce;
-        if !(8..=256).contains(&nonce.len())
-            || !nonce.bytes().all(|b| b.is_ascii_alphanumeric())
-        {
+        if !(8..=256).contains(&nonce.len()) || !nonce.bytes().all(|b| b.is_ascii_alphanumeric()) {
             return Err(os_err("invalid nonce"));
         }
         Ok(nonce)
     }
 
     pub async fn authenticate(
-        &self,
+        &mut self,
         wallet_id: i64,
         wallet: &Address,
         chain_id: u64,
@@ -640,6 +819,15 @@ impl OpenSeaClient {
     ) -> AppResult<()> {
         if chain_id == 0 {
             return Err(AppError::Invalid("chain id required for SIWE".into()));
+        }
+        if !crate::vault::is_unlocked().unwrap_or(false) {
+            clear_sessions();
+            return Err(AppError::VaultLocked);
+        }
+        if let Some((client, jar)) = session_get(wallet_id, chain_id) {
+            self.client = client;
+            self.jar = jar;
+            return Ok(());
         }
         let (nonce_ct, ct) = crate::wallet_store::key_material(wallet_id)?;
         let signer = wallet::load_signer(&nonce_ct, &ct)?;
@@ -650,8 +838,7 @@ impl OpenSeaClient {
         let referer = self.collection_referer(slug)?;
         self.set_hint_cookie(wallet)?;
         let nonce = self.request_nonce(&referer).await?;
-        let issued_at =
-            chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let issued_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let domain = "opensea.io";
         let address = wallet.to_checksum(None);
         let uri = referer.as_str();
@@ -678,15 +865,15 @@ impl OpenSeaClient {
         let url = parse_url(SITE_URL)?
             .join("/__api/auth/siwe/verify")
             .map_err(|_| os_err("verify url"))?;
-        let resp = self
+        let req = self
             .client
             .post(url)
             .header(ORIGIN, origin())
             .header(REFERER, referer.as_str())
             .json(&body)
-            .send()
-            .await
-            .map_err(|_| os_err("verify transport"))?;
+            .build()
+            .map_err(|_| os_err("verify build"))?;
+        let resp = self.send(req).await?;
         if !resp.status().is_success() {
             return Err(os_err(format!("verify http {}", resp.status().as_u16())));
         }
@@ -701,10 +888,15 @@ impl OpenSeaClient {
         if auth_addr != *wallet {
             return Err(os_err("session wallet mismatch"));
         }
+        session_put(wallet_id, chain_id, self.client.clone(), self.jar.clone());
         Ok(())
     }
 
-    pub async fn fetch_stages(&self, slug: &str, wallet: &Address) -> AppResult<Vec<StageAssessment>> {
+    pub async fn fetch_stages(
+        &self,
+        slug: &str,
+        wallet: &Address,
+    ) -> AppResult<Vec<StageAssessment>> {
         validate_slug(slug)?;
         let referer = self.collection_referer(slug)?;
         let address = format!("{wallet:#x}");
@@ -731,26 +923,23 @@ impl OpenSeaClient {
                 .append_pair("extensions", &extensions);
         }
 
-        let resp = self
+        let req = self
             .client
             .get(url)
             .header(ACCEPT, "application/json")
             .header(ORIGIN, origin())
             .header(REFERER, referer.as_str())
-            .send()
-            .await
-            .map_err(|_| os_err("eligibility transport"))?;
+            .build()
+            .map_err(|_| os_err("eligibility build"))?;
+        let resp = self.send(req).await?;
         check_status(resp.status().as_u16())?;
         let text = limited_text(resp, GQL_LIMIT).await?;
 
         if let Ok(env) = serde_json::from_str::<GraphQlEnvelope<EligibilityQueryData>>(&text) {
-            let persisted_retry = env
-                .errors
-                .iter()
-                .any(|e| {
-                    let m = e.message.to_ascii_lowercase();
-                    m.contains("persistedquery")
-                });
+            let persisted_retry = env.errors.iter().any(|e| {
+                let m = e.message.to_ascii_lowercase();
+                m.contains("persistedquery")
+            });
             if !persisted_retry {
                 let data = decode_envelope(env)?;
                 return Ok(self.with_stage_times(slug, map_stages(data)).await);
@@ -763,7 +952,7 @@ impl OpenSeaClient {
             query: ELIGIBILITY_QUERY,
             variables: &variables,
         };
-        let resp = self
+        let req = self
             .client
             .post(GRAPHQL_URL)
             .header(ACCEPT, "application/json")
@@ -771,9 +960,9 @@ impl OpenSeaClient {
             .header(REFERER, referer.as_str())
             .header("x-app-id", APP_ID)
             .json(&body)
-            .send()
-            .await
-            .map_err(|_| os_err("eligibility post transport"))?;
+            .build()
+            .map_err(|_| os_err("eligibility post build"))?;
+        let resp = self.send(req).await?;
         check_status(resp.status().as_u16())?;
         let text = limited_text(resp, GQL_LIMIT).await?;
         let env: GraphQlEnvelope<EligibilityQueryData> =
@@ -835,7 +1024,7 @@ impl OpenSeaClient {
             query: STAGE_TIMES_QUERY,
             variables: &variables,
         };
-        let resp = self
+        let req = self
             .client
             .post(GRAPHQL_URL)
             .header(ACCEPT, "application/json")
@@ -843,9 +1032,9 @@ impl OpenSeaClient {
             .header(REFERER, referer.as_str())
             .header("x-app-id", APP_ID)
             .json(&body)
-            .send()
-            .await
+            .build()
             .ok()?;
+        let resp = self.send(req).await.ok()?;
         if !resp.status().is_success() {
             return None;
         }
@@ -862,10 +1051,7 @@ impl OpenSeaClient {
         quantity: u64,
         token_id: &str,
     ) -> AppResult<MintActionTx> {
-        if quantity == 0
-            || token_id.is_empty()
-            || !token_id.bytes().all(|b| b.is_ascii_digit())
-        {
+        if quantity == 0 || token_id.is_empty() || !token_id.bytes().all(|b| b.is_ascii_digit()) {
             return Err(AppError::Invalid("bad mint quantity/token id".into()));
         }
         if resolved.chain_identifier.is_empty() {
@@ -904,7 +1090,7 @@ impl OpenSeaClient {
             query: MINT_ACTION_QUERY,
             variables: &variables,
         };
-        let resp = self
+        let req = self
             .client
             .post(GRAPHQL_URL)
             .header(ACCEPT, "application/json")
@@ -912,9 +1098,9 @@ impl OpenSeaClient {
             .header(REFERER, referer.as_str())
             .header("x-app-id", APP_ID)
             .json(&body)
-            .send()
-            .await
-            .map_err(|_| os_err("mint action transport"))?;
+            .build()
+            .map_err(|_| os_err("mint action build"))?;
+        let resp = self.send(req).await?;
         check_status(resp.status().as_u16())?;
         let text = limited_text(resp, GQL_LIMIT).await?;
         let env: GraphQlEnvelope<MintActionQueryData> =
@@ -925,7 +1111,7 @@ impl OpenSeaClient {
 
     /// Full per-wallet plan: SIWE → stages → pick eligible → MintAction calldata.
     pub async fn plan_wallet_mint(
-        &self,
+        &mut self,
         wallet_id: i64,
         wallet: &Address,
         resolved: &ResolvedCollection,
@@ -943,7 +1129,16 @@ impl OpenSeaClient {
         }
         self.authenticate(wallet_id, wallet, network, &resolved.slug)
             .await?;
-        let stages = self.fetch_stages(&resolved.slug, wallet).await?;
+        let stages = match self.fetch_stages(&resolved.slug, wallet).await {
+            Ok(stages) => stages,
+            Err(e) if is_auth_error(&e) => {
+                invalidate_session(wallet_id);
+                self.authenticate(wallet_id, wallet, network, &resolved.slug)
+                    .await?;
+                self.fetch_stages(&resolved.slug, wallet).await?
+            }
+            Err(e) => return Err(e),
+        };
 
         // Schedule guard: never ask OpenSea for calldata while no eligible
         // stage is actually open. DropNotMintingError comes from that exact
@@ -952,8 +1147,10 @@ impl OpenSeaClient {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        let eligible_stages: Vec<&StageAssessment> =
-            stages.iter().filter(|s| s.is_eligible.unwrap_or(false)).collect();
+        let eligible_stages: Vec<&StageAssessment> = stages
+            .iter()
+            .filter(|s| s.is_eligible.unwrap_or(false))
+            .collect();
         let is_open = |s: &&StageAssessment| {
             s.starts_at_ms.map(|t| t <= now_ms).unwrap_or(true)
                 && !s.ends_at_ms.map(|t| t <= now_ms).unwrap_or(false)
@@ -965,11 +1162,9 @@ impl OpenSeaClient {
             }
             // Every eligible stage has already closed — say so instead of
             // implying the drop is still upcoming.
-            let all_ended = eligible_stages.iter().all(|s| {
-                s.ends_at_ms
-                    .map(|t| t <= now_ms)
-                    .unwrap_or(false)
-            });
+            let all_ended = eligible_stages
+                .iter()
+                .all(|s| s.ends_at_ms.map(|t| t <= now_ms).unwrap_or(false));
             if all_ended {
                 let hint = eligible_stages
                     .iter()
@@ -981,16 +1176,16 @@ impl OpenSeaClient {
                 return Err(os_err(hint));
             }
             // Everything eligible is scheduled for later.
-            let next = eligible_stages
-                .iter()
-                .filter_map(|s| s.starts_at_ms)
-                .min();
+            let next = eligible_stages.iter().filter_map(|s| s.starts_at_ms).min();
             let hint = match next {
-                Some(ts) => {
-                    chrono::DateTime::from_timestamp_millis(ts)
-                        .map(|d| format!("drop not live yet — opens {}", d.format("%Y-%m-%d %H:%M UTC")))
-                        .unwrap_or_else(|| "drop not live yet".into())
-                }
+                Some(ts) => chrono::DateTime::from_timestamp_millis(ts)
+                    .map(|d| {
+                        format!(
+                            "drop not live yet — opens {}",
+                            d.format("%Y-%m-%d %H:%M UTC")
+                        )
+                    })
+                    .unwrap_or_else(|| "drop not live yet".into()),
                 None => "drop not live yet (no schedule reported)".into(),
             };
             return Err(os_err(hint));
@@ -1013,7 +1208,11 @@ impl OpenSeaClient {
         )?;
         let value_u256 = alloy::primitives::U256::from_str_radix(
             action.value_wei.trim_start_matches("0x"),
-            if action.value_wei.starts_with("0x") { 16 } else { 10 },
+            if action.value_wei.starts_with("0x") {
+                16
+            } else {
+                10
+            },
         )
         .map_err(|_| os_err("bad mint action value"))?;
         Ok(OpenSeaMintPlan {
@@ -1103,7 +1302,10 @@ fn decode_mint_action(data: MintActionQueryData) -> AppResult<MintActionTx> {
     let swap = data.swap.ok_or_else(|| os_err("missing swap"))?;
     if !swap.errors.is_empty() {
         let kinds: Vec<_> = swap.errors.iter().map(|e| e.kind.as_str()).collect();
-        return Err(os_err(format!("mint action rejected: {}", kinds.join(", "))));
+        return Err(os_err(format!(
+            "mint action rejected: {}",
+            kinds.join(", ")
+        )));
     }
     let mut kinds = Vec::new();
     let mut txs = Vec::new();
@@ -1308,10 +1510,7 @@ fn parse_stage_times(
 }
 
 /// Fill times the eligibility query did not report, keyed by (type, index).
-fn merge_stage_times(
-    stages: &mut [StageAssessment],
-    times: &HashMap<(String, u32), StageTimes>,
-) {
+fn merge_stage_times(stages: &mut [StageAssessment], times: &HashMap<(String, u32), StageTimes>) {
     for s in stages.iter_mut() {
         if let Some(t) = times.get(&(s.stage_type.clone(), s.stage_index)) {
             if s.starts_at_ms.is_none() {
@@ -1353,17 +1552,27 @@ fn check_status(status: u16) -> AppResult<()> {
     }
 }
 
+fn rest_error_detail(text: &str) -> String {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
+        for key in ["detail", "message", "error"] {
+            if let Some(msg) = value.get(key).and_then(|v| v.as_str()) {
+                if !msg.is_empty() {
+                    return msg.chars().take(300).collect();
+                }
+            }
+        }
+        if let Some(errors) = value.get("errors") {
+            return errors.to_string().chars().take(300).collect();
+        }
+    }
+    text.chars().take(300).collect()
+}
+
 async fn limited_text(resp: reqwest::Response, limit: usize) -> AppResult<String> {
-    if resp
-        .content_length()
-        .is_some_and(|l| l > limit as u64)
-    {
+    if resp.content_length().is_some_and(|l| l > limit as u64) {
         return Err(os_err("response too large"));
     }
-    let text = resp
-        .text()
-        .await
-        .map_err(|_| os_err("response body"))?;
+    let text = resp.text().await.map_err(|_| os_err("response body"))?;
     if text.len() > limit {
         return Err(os_err("response too large"));
     }
@@ -1382,7 +1591,10 @@ pub fn assess_stages(stages: &[StageAssessment]) -> (bool, String) {
             .or(s.max_total_mintable_by_wallet);
         let max_part = max.map(|m| format!(", max {m}/wallet")).unwrap_or_default();
         if s.stage_type == "PUBLIC_SALE" {
-            return (true, format!("eligible via OpenSea (PUBLIC_SALE){max_part}"));
+            return (
+                true,
+                format!("eligible via OpenSea (PUBLIC_SALE){max_part}"),
+            );
         }
         let via = if s.eligible_minter.is_some() {
             " via linked wallet"
@@ -1445,7 +1657,7 @@ pub async fn plan_mint(
     let wallet: Address = wallet_addr
         .parse()
         .map_err(|_| AppError::Invalid("bad wallet address".into()))?;
-    let client = OpenSeaClient::new()?;
+    let mut client = OpenSeaClient::new()?;
     let resolved = client
         .resolve_collection(collection, Some(expected_network))
         .await?
@@ -1495,7 +1707,7 @@ pub async fn check_wallet_stages(
     let wallet: Address = wallet_addr
         .parse()
         .map_err(|_| AppError::Invalid("bad wallet address".into()))?;
-    let client = OpenSeaClient::new()?;
+    let mut client = OpenSeaClient::new()?;
     let Some(resolved) = client
         .resolve_collection(collection, Some(expected_network))
         .await?
@@ -1513,7 +1725,17 @@ pub async fn check_wallet_stages(
     client
         .authenticate(wallet_id, &wallet, network, &resolved.slug)
         .await?;
-    let stages = client.fetch_stages(&resolved.slug, &wallet).await?;
+    let stages = match client.fetch_stages(&resolved.slug, &wallet).await {
+        Ok(stages) => stages,
+        Err(e) if is_auth_error(&e) => {
+            invalidate_session(wallet_id);
+            client
+                .authenticate(wallet_id, &wallet, network, &resolved.slug)
+                .await?;
+            client.fetch_stages(&resolved.slug, &wallet).await?
+        }
+        Err(e) => return Err(e),
+    };
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -1560,7 +1782,7 @@ pub async fn check_wallet(
     let wallet: Address = wallet_addr
         .parse()
         .map_err(|_| AppError::Invalid("bad wallet address".into()))?;
-    let client = OpenSeaClient::new()?;
+    let mut client = OpenSeaClient::new()?;
     let Some(resolved) = client
         .resolve_collection(collection, Some(expected_network))
         .await?
@@ -1578,7 +1800,17 @@ pub async fn check_wallet(
     client
         .authenticate(wallet_id, &wallet, network, &resolved.slug)
         .await?;
-    let stages = client.fetch_stages(&resolved.slug, &wallet).await?;
+    let stages = match client.fetch_stages(&resolved.slug, &wallet).await {
+        Ok(stages) => stages,
+        Err(e) if is_auth_error(&e) => {
+            invalidate_session(wallet_id);
+            client
+                .authenticate(wallet_id, &wallet, network, &resolved.slug)
+                .await?;
+            client.fetch_stages(&resolved.slug, &wallet).await?
+        }
+        Err(e) => return Err(e),
+    };
     let (eligible, detail) = assess_stages(&stages);
     Ok(Some((eligible, detail)))
 }
@@ -1597,7 +1829,8 @@ mod tests {
             "nonce123",
             "2026-09-24T00:00:00Z",
         );
-        assert!(msg.starts_with("opensea.io wants you to sign in with your Ethereum account:\n0xabc\n\n"));
+        assert!(msg
+            .starts_with("opensea.io wants you to sign in with your Ethereum account:\n0xabc\n\n"));
         assert!(msg.contains("Chain ID: 4663\nNonce: nonce123\nIssued At: 2026-09-24T00:00:00Z"));
         assert!(msg.contains("URI: https://opensea.io/collection/x/overview\nVersion: 1"));
     }
@@ -1686,7 +1919,7 @@ mod tests {
                 stage_type: "FCFS_ALLOWLIST".into(),
                 stage_index: 2,
                 is_eligible: Some(true),
-                price_usd: Some(1.02), // paid FCFS — should win
+                price_usd: Some(1.02),               // paid FCFS — should win
                 starts_at_ms: Some(now_ms + 30_000), // not open yet
                 ..Default::default()
             },

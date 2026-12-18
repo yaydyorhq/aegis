@@ -16,14 +16,11 @@ impl Drop for RunGuard {
     }
 }
 
-fn try_claim_runner() -> bool {
+fn try_claim_runner() -> Option<RunGuard> {
     FUND_RUNNING
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_ok()
-}
-
-fn release_runner() {
-    FUND_RUNNING.store(false, Ordering::SeqCst);
+        .ok()
+        .map(|_| RunGuard)
 }
 
 #[derive(Serialize, Clone)]
@@ -155,7 +152,9 @@ pub fn calc_send_wei(
                 return Err("insufficient balance");
             }
             // Native fixed: sender must also cover gas on top of the send.
-            if is_native && gas_cost_native > 0 && sender_token_bal < configured + gas_cost_native
+            if is_native
+                && gas_cost_native > 0
+                && sender_token_bal < configured.saturating_add(gas_cost_native)
             {
                 return Err("insufficient for amount + gas");
             }
@@ -467,20 +466,12 @@ pub fn create_job(a: FundStartArgs) -> AppResult<FundJobRow> {
 /// Claims the single-runner slot *before* create_job so two rapid starts
 /// cannot both insert a job while only one runner ever exists.
 pub fn start(a: FundStartArgs) -> AppResult<FundJobRow> {
-    if !try_claim_runner() {
-        return Err(AppError::Other(
-            "a fund job is already running — stop it first".into(),
-        ));
-    }
-    let job = match create_job(a) {
-        Ok(j) => j,
-        Err(e) => {
-            release_runner();
-            return Err(e);
-        }
-    };
+    let guard = try_claim_runner().ok_or_else(|| {
+        AppError::Other("a fund job is already running — stop it first".into())
+    })?;
+    let job = create_job(a)?;
     tokio::spawn(async move {
-        let _guard = RunGuard;
+        let _guard = guard;
         if let Err(e) = run_job_loop(job.id).await {
             wallet_store::log_activity(
                 "fund.error",
@@ -556,23 +547,20 @@ pub fn recover_stale() {
     }
     tokio::spawn(async move {
         for id in running {
-            if !try_claim_runner() {
+            let Some(_guard) = try_claim_runner() else {
                 break;
-            }
-            {
-                let _guard = RunGuard;
-                if let Err(e) = run_job_loop(id).await {
-                    crate::logging::error(
-                        "fund",
-                        &format!("Fund job #{id} recover runner error: {e}"),
-                    );
-                    wallet_store::log_activity(
-                        "fund.error",
-                        &format!("Fund job #{id} recover runner error: {e}"),
-                        None,
-                        false,
-                    );
-                }
+            };
+            if let Err(e) = run_job_loop(id).await {
+                crate::logging::error(
+                    "fund",
+                    &format!("Fund job #{id} recover runner error: {e}"),
+                );
+                wallet_store::log_activity(
+                    "fund.error",
+                    &format!("Fund job #{id} recover runner error: {e}"),
+                    None,
+                    false,
+                );
             }
         }
     });
@@ -618,7 +606,7 @@ async fn process_one_tx(tx: &FundTxRow, job: &FundJobRow) -> AppResult<()> {
     // Single-call sites (balances, gas, nonce, send) use the chain's PRIMARY
     // endpoint — the raw rpc_url can be a comma-separated endpoint list, which
     // is only valid after endpoint_list() splits it. poll_receipt rotates.
-    let primary = chain::endpoint_list(&chain_row.rpc_url)
+    let primary = chain::rpc_candidates(job.chain_id, &chain_row.rpc_url)
         .into_iter()
         .next()
         .unwrap_or_else(|| chain_row.rpc_url.clone());
@@ -1013,7 +1001,7 @@ async fn poll_receipt(tx_id: i64, hash: &str, chain_id: i64) -> AppResult<()> {
     set_tx_status(tx_id, "confirming", Some(hash), None, None);
     // Rotate across every endpoint the chain row lists: one dead provider must
     // not blind the poll (this used to be the single default URL only).
-    let endpoints = chain::endpoint_list(&chain_row.rpc_url);
+    let endpoints = chain::rpc_candidates(chain_id, &chain_row.rpc_url);
     let mut attempts: i64 = crate::db::with_conn(|conn| {
         let n: i64 = conn.query_row(
             "SELECT poll_attempts FROM fund_txs WHERE id=?1",
@@ -1264,7 +1252,7 @@ pub async fn asset_meta(chain_id: i64, asset: &str) -> AppResult<(u8, String)> {
             "asset must be 'native' or a 0x token address".into(),
         ));
     }
-    let primary = chain::endpoint_list(&row.rpc_url)
+    let primary = chain::rpc_candidates(chain_id, &row.rpc_url)
         .into_iter()
         .next()
         .unwrap_or_else(|| row.rpc_url.clone());
@@ -1279,7 +1267,7 @@ pub async fn preview(a: FundStartArgs) -> AppResult<FundPreview> {
         .into_iter()
         .find(|c| c.chain_id == a.chain_id)
         .ok_or_else(|| AppError::NotFound(format!("chain {}", a.chain_id)))?;
-    let primary = chain::endpoint_list(&chain_row.rpc_url)
+    let primary = chain::rpc_candidates(a.chain_id, &chain_row.rpc_url)
         .into_iter()
         .next()
         .unwrap_or_else(|| chain_row.rpc_url.clone());
