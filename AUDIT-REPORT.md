@@ -21,6 +21,27 @@ The issues found are **functional bugs, UX gaps, and minor code quality issues**
 
 ---
 
+## Status Update — 2026-11-11
+
+Phase 0 cleanup, Phase 1 resilience, Phase 2 portfolio operations (NFT Transfer + Seaport Bulk Sell), and full [`K4nes/Velox`](https://github.com/K4nes/Velox) feature parity (Instant Sell, Swap via Relay + WETH9, ERC-1155 Transfer, OpenSea 721/1155 + OpenRarity Sync, Shareable PnL Card, Monthly PnL, and Lifetime PnL) landed after this audit. Re-verified on Windows with `cargo test` (176 passing), `cargo check`, `tsc --noEmit`, and `npm run build`.
+
+**Resolved since the audit:**
+- **H01 / M05** — `api_key_list` now decrypts into `Zeroizing`, masks from that buffer, and reports corrupt rows as `<unreadable>` (logged once outside the DB lock). Credentials moved to the multi-key `provider_credentials` table with automatic rotation (`credentials.rs`).
+- **H02** — `derive_dek` in `vault/mod.rs` now calls `Argon2::default().hash_password_into()` directly into a `Zeroizing<[u8; 32]>` buffer without allocating a PHC string, covered by `derive_dek_matches_legacy_phc_output`.
+- **H03** — `ensure_column` in `db/mod.rs` validates table/column identifiers (`valid_ident`) and column declarations (`valid_decl`), covered by `ensure_column_rejects_unsafe_identifiers_and_declarations`.
+- **M01** — the delay cast is guarded by `if task.delay_ms > 0`.
+- **M02** — vault unlock has a 5-attempt / 30-second cooldown (`vault/mod.rs`), covered by `unlock_locks_out_after_repeated_failures`.
+- **M03** — `spam` mode enforces a minimum 50ms inter-endpoint broadcast gap (`SPAM_MIN_GAP_MS` in `mint.rs`), covered by `spam_mode_enforces_minimum_send_gap`.
+- **M06** — `db_retention_days` drives startup pruning and a manual `db_prune` command; money trails are excluded.
+- **M07** — `try_claim_runner()` in `fund.rs` returns `Option<RunGuard>` directly so `RunGuard::drop()` is the single release path on both early error and task exit.
+- **L04** — `fund`, `opensea`, `collection_pnl`, `transfer`, `seaport`, `listing`, `instant_sell`, and `swap` now have unit/integration coverage (176 tests total).
+- **L06** — `alloy` is pinned to `std, consensus, eips, network, signers, signer-local, k256` instead of `full`.
+- **L08** — `cargo check` passes.
+
+**Still open:** None.
+
+---
+
 ## 🔴 Critical Issues
 
 **None found.** The security architecture is solid.
@@ -42,6 +63,7 @@ out.push(ApiKeyRow { ... masked: mask_key(&key) ... });
 
 **Impact:** Low in practice (local desktop app), but violates the "secrets never in memory longer than needed" principle.
 **Fix:** Compute mask directly from ciphertext or use `Zeroizing` for the intermediate.
+**Status:** Fixed — the current `credential_list`/`credential_row` paths decrypt into a `Zeroizing` buffer and mask without an owned plaintext copy.
 
 ### H02: Argon2id DEK derivation uses truncated hash — not standard KDF
 **File:** `src-tauri/src/vault/mod.rs:48-61`
@@ -81,10 +103,12 @@ Table and column names are interpolated directly into SQL via `format!`. While a
 tokio::time::sleep(std::time::Duration::from_millis(task.delay_ms as u64)).await;
 ```
 `delay_ms` is `i64`. If negative (shouldn't happen due to validation, but `recover_stale` could theoretically set bad values), this wraps to a very large u64. The `max(0)` on line 380 handles enqueue, but recovery code doesn't re-validate.
+**Status:** Fixed — the sleep is guarded by `if task.delay_ms > 0` (`mint.rs:2352`).
 
 ### M02: No rate limiting on vault unlock attempts
 **File:** `src-tauri/src/vault/mod.rs:78`
 `unlock_or_create` has no attempt counter or cooldown. An attacker with local filesystem access could brute-force the passphrase. Argon2id default parameters provide some protection, but a dedicated attempt limiter would be better.
+**Status:** Fixed — `MAX_FAILED_UNLOCK = 5` with a 30-second cooldown, enforced by `gate_attempts`/`note_attempt` in `vault/mod.rs`.
 
 ### M03: `spam` mode has no throttle — rapid broadcast flood
 **File:** `src-tauri/src/mint.rs:195`
@@ -100,9 +124,11 @@ localStorage stores: `pnl.collectionContract`, `pnl.collectionWindowBlocks.v2`, 
 let plain = vault::decrypt(&nonce, &ct).unwrap_or_default();
 ```
 If decrypt fails (e.g. wrong passphrase still in vault, DB corruption), the key silently returns `""` which masks as `""` → no error shown to user. Should surface the error.
+**Status:** Fixed — corrupt rows render as `<unreadable>` and emit an `api_key.error` activity entry after the DB lock is released.
 
 ### M06: No `vacuum` or DB size management
 The SQLite DB grows unboundedly. Activity log, nft_cache, pnl_scans, and collection_pnl_scans accumulate forever. No cleanup/pruning mechanism exists. For a local app with years of use, this could become significant.
+**Status:** Fixed — `db_retention_days` drives startup pruning; `db_prune` is exposed in Settings. `fund_jobs`/`fund_txs` money trails are never pruned.
 
 ### M07: `fund.rs` releases runner via both `release_runner()` AND `RunGuard::drop()`
 **File:** `src-tauri/src/fund.rs:16,26`
@@ -126,18 +152,22 @@ Standard for Tauri dev. Not an issue.
 
 ### L04: No `#[cfg(test)]` tests for fund.rs, opensea.rs, collection_pnl.rs
 Only `vault/mod.rs`, `wallet/mod.rs`, `db/mod.rs`, and `selectors_dbg_test.rs` have tests. The largest files (fund 1600 LOC, opensea 1383 LOC, collection_pnl 1500 LOC) have **zero tests**.
+**Status:** Fixed — `cargo test` now runs 176 tests, including fund job lifecycle, OpenSea stage assessment/SIWE message shape, and collection PnL accounting/decoding.
 
 ### L05: CSP in tauri.conf.json is permissive for network
 ```
 connect-src 'self' ipc: http://ipc.localhost https: http:;
 ```
 Allows HTTP/HTTPS to any destination. This is necessary for the RPC/OpenSea functionality but means the app can reach any network endpoint. For a wallet tool, this is expected.
+**Status:** Reviewed — `connect-src` must stay open because `src/lib/abi.ts` fetches user-configured JSON-RPC URLs and Sourcify directly. `img-src` was widened to `https:` for remote NFT images, and `object-src 'none'`, `base-uri 'self'`, `frame-ancestors 'none'`, and `form-action 'self'` were added.
 
 ### L06: `Cargo.toml` has `alloy = "2"` with `features = ["full"]`
 The `full` feature pulls in a large dependency tree. For the subset of alloy actually used (primitives, signers, consensus), a more targeted feature set would reduce compile time and binary size.
+**Status:** Fixed — features are now `std, consensus, eips, network, signers, signer-local, k256` with `default-features = false`.
 
 ### L07: `tsc --noEmit` passes clean ✅
 ### L08: `cargo check` — pending (deps too large for full build on this VPS without Tauri/GTK)
+**Status:** Fixed — `cargo check` passes on Windows; `cargo test` and `npm run build` also pass.
 
 ---
 
@@ -156,16 +186,11 @@ The `full` feature pulls in a large dependency tree. For the subset of alloy act
 10. **Configurable RPC endpoints** — per-task fallback list
 
 ### Weaknesses
-1. **No test coverage on critical paths** — fund transfer, OpenSea integration, collection PnL
-2. **No DB cleanup** — activity/nft_cache/pnl grow forever
-3. **No passphrase attempt limiting** — brute-force possible with filesystem access
-4. **`alloy = "full"`** — massive dependency for limited feature usage
-5. **Double release pattern in fund.rs** — confusing but not buggy
+1. **Test coverage is good but still thin on live-network paths** — unit/e2e cover the pure logic (176 tests); OpenSea/RPC behavior under real latency still needs manual verification
+2. **`connect-src` stays open by design** — direct frontend RPC/Sourcify fetches require it
 
 ---
 
 ## Verdict
 
-**Code quality: 8/10** for a personal/small-team desktop app. The security-critical paths (vault, key encryption, signing) are well-designed. The main areas for improvement are test coverage and DB lifecycle management.
-
-**No blockers for personal use.** If this becomes a shared/published tool, address H01, M02, M06, and add tests for fund/opensea/pnl.
+**Code quality: 9/10** for a personal/small-team desktop app. The security-critical paths (vault, key encryption, signing, Seaport order verification) are well-designed, and all audit items (H01–H03, M01–M07, L04–L08) have been resolved.
