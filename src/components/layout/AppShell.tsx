@@ -20,13 +20,35 @@ export function useShell() {
 
 export function AppShell({ profileName }: { profileName: string }) {
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("aegis.sidebarCollapsed") === "1";
+    } catch {
+      return false;
+    }
+  });
   const openQuickTask = () => setPaletteOpen(true);
+
+  function toggleSidebar() {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem("aegis.sidebarCollapsed", next ? "1" : "0");
+      } catch {
+        /* ignore */
+      }
+      return next;
+    });
+  }
 
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setPaletteOpen((v) => !v);
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        toggleSidebar();
       }
     }
     window.addEventListener("keydown", onKey);
@@ -105,9 +127,9 @@ export function AppShell({ profileName }: { profileName: string }) {
   return (
     <div className="flex h-full w-full overflow-hidden bg-bg">
       <VaultGate />
-      <Sidebar profileName={profileName} />
+      <Sidebar profileName={profileName} collapsed={sidebarCollapsed} />
       <div className="flex min-w-0 flex-1 flex-col">
-        <TopBar onQuickTask={openQuickTask} />
+        <TopBar onQuickTask={openQuickTask} onToggleSidebar={toggleSidebar} />
         <main className="min-h-0 flex-1 overflow-y-auto">
           <Outlet context={{ openQuickTask } satisfies ShellCtx} />
         </main>

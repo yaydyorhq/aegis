@@ -74,6 +74,7 @@ export interface MintTaskRow {
   prev_tx_hash?: string | null;
   bump_count?: number;
   retry_until?: number | null;
+  kind?: string;
 }
 
 export interface EligibilityRow {
@@ -96,7 +97,91 @@ export interface NftItem {
   image?: string | null;
   name?: string | null;
   opensea_url?: string | null;
+  standard?: string;
+  quantity?: number;
+  rarity_rank?: number | null;
+  rarity_max?: number | null;
+  collection_slug?: string | null;
   fetched_at: number;
+}
+
+export interface ListingCurrency {
+  address: string;
+  symbol: string;
+  decimals: number;
+}
+
+export interface CollectionFee {
+  percent: number;
+  required: boolean;
+}
+
+export interface CollectionListingInfo {
+  slug: string;
+  name: string;
+  chain: string;
+  contract: string;
+  currency: ListingCurrency;
+  fees: CollectionFee[];
+}
+
+export interface PlannedApproval {
+  wallet_id: number;
+  address: string;
+  label: string;
+  chain_id: number;
+  from: string;
+  to: string;
+  data: string;
+  value: string;
+  contract: string;
+  token_id: string;
+}
+
+export interface PlannedOrder {
+  wallet_id: number;
+  address: string;
+  label: string;
+  chain_id: number;
+  chain: string;
+  contract: string;
+  token_id: string;
+  protocol_address: string;
+  price_wei: string;
+  fee_wei: string;
+  net_wei: string;
+  price_display: string;
+  fee_display: string;
+  net_display: string;
+  fee_recipients: string[];
+  end_time: number;
+}
+
+export interface PlannedWallet {
+  wallet_id: number;
+  address: string;
+  label: string;
+  chain_id: number;
+  approvals: PlannedApproval[];
+  orders: PlannedOrder[];
+}
+
+export interface ListingPlan {
+  collection: CollectionListingInfo;
+  price_wei: string;
+  price_display: string;
+  duration_days: number;
+  end_time: number;
+  wallets: PlannedWallet[];
+}
+
+export interface ListingSubmitResult {
+  wallet_id: number;
+  address: string;
+  contract: string;
+  token_id: string;
+  order_hash: string | null;
+  error: string | null;
 }
 
 export interface VaultStatus {
@@ -107,10 +192,21 @@ export interface VaultStatus {
 export interface RpcTestResult {
   ok: boolean;
   chain_id_returned: number | null;
+  block_number?: number | null;
   latency_ms: number | null;
   error: string | null;
   /** Whether this endpoint supports eth_call (contract interaction). */
   eth_call_ok?: boolean | null;
+}
+
+export interface CredentialProbeResult {
+  id: number;
+  provider: string;
+  ok: boolean;
+  latency_ms: number;
+  detail: string | null;
+  warning: string | null;
+  error: string | null;
 }
 
 export interface PublicDrop {
@@ -488,4 +584,196 @@ export interface StageMatrixResult {
   stage_names: string[];
   rows: StageMatrixRow[];
   checked_at: number;
+}
+
+// ── Instant Sell ─────────────────────────────────────────────────
+
+export interface CollectionOffer {
+  order_hash: string;
+  chain: string;
+  protocol_address: string;
+  offerer: string;
+  conduit_key: string;
+  salt: string;
+  start_time: number;
+  end_time: number;
+  remaining_quantity: number;
+  currency: string;
+  currency_symbol: string;
+  currency_decimals: number;
+  nft_contract: string;
+  gross_wei: string;
+  fee_wei: string;
+  net_wei: string;
+  gross_display: string;
+  fee_display: string;
+  net_display: string;
+}
+
+export interface PlannedInstantSale {
+  item_id: number;
+  wallet_id: number;
+  address: string;
+  label: string;
+  chain_id: number;
+  chain: string;
+  contract: string;
+  token_id: string;
+  offer_hash: string;
+  protocol_address: string;
+  offerer: string;
+  conduit_key: string;
+  salt: string;
+  currency: string;
+  currency_symbol: string;
+  currency_decimals: number;
+  gross_wei: string;
+  fee_wei: string;
+  net_wei: string;
+  gross_display: string;
+  fee_display: string;
+  net_display: string;
+  end_time: number;
+}
+
+export interface SkippedInstantSale {
+  item_id: number;
+  wallet_id: number;
+  address: string;
+  token_id: string;
+  reason: string;
+}
+
+export interface InstantSellPlan {
+  collection: CollectionListingInfo;
+  min_price_wei: string;
+  min_price_display: string;
+  total_gross_wei: string;
+  total_fee_wei: string;
+  total_net_wei: string;
+  total_gross_display: string;
+  total_fee_display: string;
+  total_net_display: string;
+  offers: CollectionOffer[];
+  sales: PlannedInstantSale[];
+  skipped: SkippedInstantSale[];
+  approvals: PlannedApproval[];
+}
+
+export interface InstantSellItemResult {
+  item_id: number;
+  wallet_id: number;
+  address: string;
+  token_id: string;
+  offer_hash: string;
+  net_display: string;
+  ok: boolean;
+  task_id: number | null;
+  error: string | null;
+}
+
+export interface InstantSellSubmitResult {
+  queued: number;
+  failed: number;
+  results: InstantSellItemResult[];
+  tasks: MintTaskRow[];
+}
+
+// ── Swap ─────────────────────────────────────────────────────────
+
+export interface SwapAsset {
+  chain_id: number;
+  symbol: string;
+  name: string;
+  address: string;
+  decimals: number;
+  is_native: boolean;
+  is_wrapped_native: boolean;
+}
+
+export interface WalletTokenBalance {
+  wallet_id: number;
+  address: string;
+  label: string;
+  balance_wei: string;
+  balance_display: string;
+  native_wei: string;
+  native_display: string;
+}
+
+export interface SwapStepTx {
+  step_id: string;
+  request_id: string | null;
+  from: string;
+  to: string;
+  data: string;
+  value: string;
+  chain_id: number;
+  gas_limit: string | null;
+  max_fee_per_gas: string | null;
+  max_priority_fee_per_gas: string | null;
+}
+
+export interface SwapQuoteResult {
+  operation: string;
+  request_id: string | null;
+  origin_chain_id: number;
+  destination_chain_id: number;
+  token_in: SwapAsset;
+  token_out: SwapAsset;
+  amount_in_wei: string;
+  amount_in_display: string;
+  amount_out_wei: string;
+  amount_out_display: string;
+  min_amount_out_wei: string;
+  min_amount_out_display: string;
+  rate: string | null;
+  price_impact_pct: string | null;
+  gas_fee_usd: string | null;
+  relayer_fee_usd: string | null;
+  steps: SwapStepTx[];
+}
+
+export interface SwapWalletRunResult {
+  wallet_id: number;
+  address: string;
+  label: string;
+  operation: string;
+  amount_in_display: string;
+  amount_out_display: string;
+  request_id: string | null;
+  ok: boolean;
+  task_ids: number[];
+  error: string | null;
+}
+
+export interface SwapBatchResult {
+  queued_wallets: number;
+  failed_wallets: number;
+  results: SwapWalletRunResult[];
+  tasks: MintTaskRow[];
+}
+
+export interface RelayIntentStatus {
+  request_id: string;
+  status: string;
+  details: string | null;
+  tx_hashes: string[];
+}
+
+// ── PnL Records & ETH/USDT Quote ─────────────────────────────────
+
+export interface CollectionPnlRecordRow {
+  id: number;
+  contract: string;
+  chain_id: number;
+  scanned_at: number;
+  result: CollectionPnlResult;
+}
+
+export interface EthUsdtQuote {
+  price: number;
+  updated_at: string;
+  source: string;
+  fetched_at_ms: number;
 }

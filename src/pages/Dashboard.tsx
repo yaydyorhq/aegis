@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { ChartNoAxesCombined, Clock, Flame, FolderOpen, KeyRound, Network, RefreshCw, ShieldCheck, TrendingDown, TrendingUp, Wallet, Zap } from "lucide-react";
+import { ArrowLeftRight, ChartNoAxesCombined, Clock, Flame, FolderOpen, Images, KeyRound, Network, RefreshCw, Send, ShieldCheck, Tag, TrendingDown, TrendingUp, Wallet, Zap } from "lucide-react";
 import { ipc } from "../lib/ipc";
 import type { ActivityRow, CollectionPnlPoint, ModuleStatusItem, NetworkOverview, PortfolioLive, StatsOverview } from "../lib/types";
 import { StatusDot } from "../components/ui";
@@ -316,6 +316,68 @@ export function DashboardPage({ onQuickTask }: { onQuickTask?: () => void }) {
           >
             <Zap className="h-4 w-4" /> Quick task
           </button>
+        </div>
+
+        {/* ── Quick Launch Velox Action Bar ── */}
+        <div className="mb-6 grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
+          {(
+            [
+              {
+                label: "Token Swap",
+                sub: "Relay + WETH9",
+                icon: <ArrowLeftRight className="h-4 w-4 text-accent" />,
+                to: "/swap",
+              },
+              {
+                label: "Instant Sell",
+                sub: "OpenSea bids",
+                icon: <Zap className="h-4 w-4 text-warn" />,
+                to: "/instant-sell",
+              },
+              {
+                label: "Bulk Sell",
+                sub: "Seaport listings",
+                icon: <Tag className="h-4 w-4 text-ok" />,
+                to: "/bulk-sell",
+              },
+              {
+                label: "Bulk Transfer",
+                sub: "ERC-721 / 1155",
+                icon: <Send className="h-4 w-4 text-accent" />,
+                to: "/transfer",
+              },
+              {
+                label: "PnL Card",
+                sub: "959×600 PNG",
+                icon: <ChartNoAxesCombined className="h-4 w-4 text-ok" />,
+                to: "/pnl?tab=card",
+              },
+              {
+                label: "NFT Portfolio",
+                sub: "Rarity & holdings",
+                icon: <Images className="h-4 w-4 text-accent" />,
+                to: "/gallery",
+              },
+            ] as const
+          ).map((item) => (
+            <button
+              key={item.label}
+              onClick={() => nav(item.to)}
+              className="group flex items-center gap-3 rounded-[14px] border border-line bg-card px-3.5 py-2.5 text-left transition-all hover:border-accent/50 hover:bg-line/30"
+            >
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-line bg-bg transition-colors group-hover:border-accent/40">
+                {item.icon}
+              </div>
+              <div className="min-w-0">
+                <div className="truncate text-[12.5px] font-semibold text-fg">
+                  {item.label}
+                </div>
+                <div className="truncate font-mono text-[10px] text-muted">
+                  {item.sub}
+                </div>
+              </div>
+            </button>
+          ))}
         </div>
 
         <div className="mb-6 grid grid-cols-1 gap-4 lg:grid-cols-[1fr_300px]">
@@ -791,7 +853,7 @@ export function DashboardPage({ onQuickTask }: { onQuickTask?: () => void }) {
           <Board
             label="Session"
             right={<KeyRound className="h-3.5 w-3.5 text-muted" />}
-            footer={<BoardLabel>AEGIS 0.1.0 · TAURI 2 + REACT + SQLITE</BoardLabel>}
+            footer={<BoardLabel>AEGIS 0.2.0 · VELOX EDITION · TAURI 2 + REACT + SQLITE</BoardLabel>}
           >
             <div className="space-y-1 p-2">
               {[

@@ -3,7 +3,24 @@ import { ipc } from "../lib/ipc";
 import type { ActivityRow } from "../lib/types";
 import { EmptyState, PageHeader, StatusDot } from "../components/ui";
 
-const KINDS = ["", "wallet", "mint", "eligibility", "nft", "vault", "chain", "pnl", "api_key", "rpc"];
+const KINDS = [
+  "",
+  "wallet",
+  "mint",
+  "transfer",
+  "listing",
+  "instant_sell",
+  "swap",
+  "approval",
+  "fund",
+  "eligibility",
+  "nft",
+  "vault",
+  "chain",
+  "pnl",
+  "api_key",
+  "rpc",
+];
 
 export function ActivityPage() {
   const [rows, setRows] = useState<ActivityRow[]>([]);
@@ -39,7 +56,7 @@ export function ActivityPage() {
         title="Activity"
         subtitle="Append-only local ledger of every operation"
         action={
-          <div className="flex gap-1.5">
+          <div className="flex flex-wrap gap-1.5">
             {KINDS.map((k) => (
               <button
                 key={k || "all"}

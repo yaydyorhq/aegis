@@ -1,11 +1,15 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { getVersion } from "@tauri-apps/api/app";
+import { useNavigate } from "react-router-dom";
 import {
   Bell,
+  Database,
   Info,
+  KeyRound,
   Lock,
   Monitor,
   Moon,
+  Network,
   Palette,
   RefreshCw,
   ShieldCheck,
@@ -15,6 +19,7 @@ import {
 } from "lucide-react";
 import { PageHeader, StatusDot, Switch, pushToast } from "../components/ui";
 import { ipc } from "../lib/ipc";
+import type { StatsOverview } from "../lib/types";
 import { cn } from "../lib/utils";
 import {
   notifyOsEnabled,
@@ -32,8 +37,6 @@ const THEME_OPTIONS: { value: ThemePref; label: string; icon: typeof Monitor }[]
 
 const selectCls =
   "w-full rounded-lg border border-line bg-bg px-3 py-2 text-[12.5px] outline-none focus:border-accent sm:w-auto";
-
-// ── consistent section + setting-row primitives ─────────────────────
 
 function Section({
   icon: Icon,
@@ -57,7 +60,7 @@ function Section({
     >
       <div className="flex items-center justify-between gap-3 border-b border-line px-5 py-3">
         <div className="flex items-center gap-2 text-[13px] font-semibold text-fg">
-          <Icon className="h-4 w-4 text-muted" />
+          <Icon className="h-4 w-4 text-accent" />
           {title}
         </div>
         {right}
@@ -67,8 +70,6 @@ function Section({
   );
 }
 
-/** Label + description above the control on narrow windows, side-by-side on
- *  wide ones — hairline between rows. */
 function Row({
   label,
   description,
@@ -81,7 +82,7 @@ function Row({
   return (
     <div className="flex flex-col gap-2.5 py-3 first:pt-1 last:pb-1 sm:flex-row sm:items-center sm:justify-between sm:gap-4 [&:not(:first-child)]:border-t [&:not(:first-child)]:border-line/60">
       <div className="min-w-0">
-        <div className="text-[12.5px] text-fg">{label}</div>
+        <div className="text-[12.5px] font-medium text-fg">{label}</div>
         {description ? (
           <div className="mt-0.5 text-[11.5px] leading-relaxed text-muted">{description}</div>
         ) : null}
@@ -92,25 +93,33 @@ function Row({
 }
 
 export function SettingsPage() {
+  const nav = useNavigate();
   const profileName = useAppStore((s) => s.profileName);
   const setProfileName = useAppStore((s) => s.setProfileName);
   const theme = useAppStore((s) => s.theme);
   const setTheme = useAppStore((s) => s.setTheme);
-  const { status, lock, refresh } = useVaultStore();
+  const { status, lock, unlock, refresh } = useVaultStore();
   const [draft, setDraft] = useState(profileName);
   const [saved, setSaved] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [notifyOs, setNotifyOs] = useState(notifyOsEnabled);
   const [notifySound, setNotifySound] = useState(notifySoundEnabled);
-  /** Auto re-scan interval for the Collection PnL, minutes (0 = off). */
   const [autoscan, setAutoscan] = useState<string>("0");
-  /** Vault auto-lock after idle minutes (0 = off). */
   const [autolock, setAutolock] = useState<string>("0");
-  /** Append-only table retention in days (0 = keep everything). */
   const [retention, setRetention] = useState<string>("0");
   const [pruning, setPruning] = useState(false);
-  /** Real app version from the Tauri build — proves which binary you run. */
   const [appVersion, setAppVersion] = useState("0.2.0");
+  const [stats, setStats] = useState<StatsOverview | null>(null);
+  const [unlockPwd, setUnlockPwd] = useState("");
+  const [unlocking, setUnlocking] = useState(false);
+
+  const loadStats = useCallback(async () => {
+    try {
+      setStats(await ipc<StatsOverview>("stats_overview"));
+    } catch {
+      // ignore
+    }
+  }, []);
 
   useEffect(() => {
     void getVersion()
@@ -120,13 +129,13 @@ export function SettingsPage() {
 
   useEffect(() => {
     void refresh();
-  }, [refresh]);
+    void loadStats();
+  }, [refresh, loadStats, status?.unlocked]);
 
   useEffect(() => {
     setDraft(profileName);
   }, [profileName]);
 
-  // Settings persisted in the backend meta table, hydrated once on mount.
   useEffect(() => {
     void (async () => {
       try {
@@ -164,6 +173,7 @@ export function SettingsPage() {
       const total =
         r.activity + r.pnl_scans + r.collection_scans + r.eligibility + r.nft_cache;
       pushToast("Prune complete", "ok", `${total} row(s) removed (${days}-day retention)`);
+      await loadStats();
     } catch (e) {
       setErr(String(e));
     } finally {
@@ -175,14 +185,33 @@ export function SettingsPage() {
     const n = draft.trim() || profileName;
     setProfileName(n);
     setSaved(true);
+    pushToast("Profile saved", "ok");
     setTimeout(() => setSaved(false), 1500);
   }
 
   async function onLock() {
     try {
       await lock();
+      pushToast("Vault locked", "info");
     } catch (e) {
       setErr(String(e));
+    }
+  }
+
+  async function onUnlockInline(e: FormEvent) {
+    e.preventDefault();
+    if (!unlockPwd) return;
+    setUnlocking(true);
+    setErr(null);
+    try {
+      await unlock(unlockPwd);
+      setUnlockPwd("");
+      pushToast("Vault unlocked", "ok");
+      await loadStats();
+    } catch (e2) {
+      setErr(String(e2));
+    } finally {
+      setUnlocking(false);
     }
   }
 
@@ -191,7 +220,7 @@ export function SettingsPage() {
       <PageHeader
         suite="Infrastructure"
         title="Settings"
-        subtitle="Local preferences — stored on this device only"
+        subtitle="Local preferences, vault security, automations, and database diagnostics — stored on this device only"
       />
 
       {err ? (
@@ -200,9 +229,9 @@ export function SettingsPage() {
         </div>
       ) : null}
 
-      <div className="grid max-w-3xl items-start gap-4 lg:grid-cols-2">
+      <div className="grid max-w-5xl items-start gap-4 lg:grid-cols-2">
         <Section icon={User} title="Profile">
-          <div className="flex flex-col gap-2 py-2 first:pt-1 last:pb-1 sm:flex-row">
+          <div className="flex flex-col gap-2 py-2.5 first:pt-1 last:pb-1 sm:flex-row">
             <input
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
@@ -216,6 +245,9 @@ export function SettingsPage() {
               {saved ? "Saved" : "Save"}
             </button>
           </div>
+          <p className="pb-1 text-[11.5px] text-muted">
+            Displayed on the Dashboard command header and activity session card.
+          </p>
         </Section>
 
         <Section icon={Palette} title="Appearance">
@@ -238,7 +270,7 @@ export function SettingsPage() {
               ))}
             </div>
             <p className="mt-2 text-[11.5px] text-muted">
-              System follows your OS appearance. Saved on this device.
+              System follows your OS appearance. You can also toggle Dark/Light anytime from the sidebar footer.
             </p>
           </div>
         </Section>
@@ -278,7 +310,7 @@ export function SettingsPage() {
           <div className="divide-y divide-line/60">
             <Row
               label="Portfolio auto re-scan"
-              description="Re-runs your last Collection PnL scan (same contract, wallets, window, and fee) so the Dashboard sparkline and net PnL fill themselves. Scans are RPC-heavy — 5 minutes suits launch days, 60 minutes is plenty for holding."
+              description="Re-runs your last Collection PnL scan (same contract, wallets, window, and fee) so the Dashboard sparkline and net PnL fill themselves."
             >
               <select
                 value={autoscan}
@@ -297,11 +329,18 @@ export function SettingsPage() {
           </div>
         </Section>
 
-        <Section icon={ShieldCheck} title="Security" className="lg:col-span-2"
+        <Section
+          icon={ShieldCheck}
+          title="Vault Security"
+          className="lg:col-span-2"
           right={
             <div className="flex items-center gap-2 text-[11.5px] text-muted">
               <StatusDot ok={!!status?.unlocked} />
-              {status?.unlocked ? "Unlocked" : status?.initialized ? "Locked" : "Not initialized"}
+              {status?.unlocked
+                ? "Unlocked"
+                : status?.initialized
+                  ? "Locked"
+                  : "Not initialized"}
             </div>
           }
         >
@@ -310,12 +349,11 @@ export function SettingsPage() {
               <div className="space-y-1 text-[11.5px] text-muted">
                 <div className="flex items-center gap-2">
                   <ShieldCheck className="h-3.5 w-3.5 text-ok" />
-                  Argon2id key derivation · AES-256-GCM encryption
+                  Argon2id key derivation · AES-256-GCM authenticated encryption
                 </div>
                 <div className="flex items-center gap-2">
                   <Lock className="h-3.5 w-3.5" />
-                  Private keys never leave this device; the encryption key lives
-                  only in process memory.
+                  Private keys and API credentials never leave this device; the decryption key lives only in process memory.
                 </div>
               </div>
             </div>
@@ -339,9 +377,12 @@ export function SettingsPage() {
                     <option value="30">After 30 minutes</option>
                   </select>
                 </Row>
-                <Row label="Lock now" description="Wipe the encryption key from memory — unlock to sign again.">
+                <Row
+                  label="Lock now"
+                  description="Wipe the encryption key from memory — unlock to sign transactions or manage credentials again."
+                >
                   <button
-                    onClick={onLock}
+                    onClick={() => void onLock()}
                     className="w-full rounded-lg border border-line bg-bg px-3.5 py-2 text-[12.5px] text-danger hover:border-danger/50 sm:w-auto"
                   >
                     Lock vault
@@ -349,14 +390,100 @@ export function SettingsPage() {
                 </Row>
               </>
             ) : (
-              <div className="py-3 text-[12px] text-warn">
-                Unlock the vault from the gate overlay to manage secrets.
-              </div>
+              <form
+                onSubmit={onUnlockInline}
+                className="flex flex-wrap items-center justify-between gap-3 py-3"
+              >
+                <div className="text-[12px] text-warn">
+                  {status?.initialized
+                    ? "Vault is currently locked. Enter your password to unlock private keys and API credentials."
+                    : "Vault is not initialized yet. Set a master password to initialize the local vault."}
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="password"
+                    placeholder={status?.initialized ? "Vault password…" : "New vault password…"}
+                    value={unlockPwd}
+                    onChange={(e) => setUnlockPwd(e.target.value)}
+                    className="w-48 rounded-lg border border-line bg-bg px-3 py-1.5 text-[12.5px] text-fg outline-none focus:border-accent"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!unlockPwd || unlocking}
+                    className="rounded-lg bg-accent px-3.5 py-1.5 text-[12.5px] font-semibold text-white disabled:opacity-40"
+                  >
+                    {unlocking ? "Unlocking…" : "Unlock vault"}
+                  </button>
+                </div>
+              </form>
             )}
           </div>
         </Section>
 
-        <Section icon={Trash2} title="Data retention" className="lg:col-span-2">
+        <Section icon={Database} title="Infrastructure & Storage Diagnostics" className="lg:col-span-2">
+          <div className="py-3">
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+              <div className="rounded-xl border border-line bg-bg/50 p-3">
+                <div className="font-mono text-[10px] uppercase tracking-[0.08em] text-muted">
+                  Enabled Chains
+                </div>
+                <div className="mt-1 font-mono text-[20px] font-semibold text-fg">
+                  {stats?.rpc_endpoints ?? 0}
+                </div>
+                <button
+                  onClick={() => nav("/chains")}
+                  className="mt-1 inline-flex items-center gap-1 font-mono text-[10.5px] text-accent hover:underline"
+                >
+                  <Network className="h-3 w-3" /> Manage Chains →
+                </button>
+              </div>
+              <div className="rounded-xl border border-line bg-bg/50 p-3">
+                <div className="font-mono text-[10px] uppercase tracking-[0.08em] text-muted">
+                  API Providers
+                </div>
+                <div className="mt-1 font-mono text-[20px] font-semibold text-fg">
+                  {stats?.api_providers ?? 0}
+                </div>
+                <button
+                  onClick={() => nav("/api-settings")}
+                  className="mt-1 inline-flex items-center gap-1 font-mono text-[10.5px] text-accent hover:underline"
+                >
+                  <KeyRound className="h-3 w-3" /> Manage Keys →
+                </button>
+              </div>
+              <div className="rounded-xl border border-line bg-bg/50 p-3">
+                <div className="font-mono text-[10px] uppercase tracking-[0.08em] text-muted">
+                  Stored Wallets
+                </div>
+                <div className="mt-1 font-mono text-[20px] font-semibold text-fg">
+                  {stats?.wallets ?? 0}
+                </div>
+                <button
+                  onClick={() => nav("/wallets")}
+                  className="mt-1 inline-flex items-center gap-1 font-mono text-[10.5px] text-accent hover:underline"
+                >
+                  Open Wallets →
+                </button>
+              </div>
+              <div className="rounded-xl border border-line bg-bg/50 p-3">
+                <div className="font-mono text-[10px] uppercase tracking-[0.08em] text-muted">
+                  Activity Ledger
+                </div>
+                <div className="mt-1 font-mono text-[20px] font-semibold text-fg">
+                  {stats?.activity_records ?? 0}
+                </div>
+                <button
+                  onClick={() => nav("/activity")}
+                  className="mt-1 inline-flex items-center gap-1 font-mono text-[10.5px] text-accent hover:underline"
+                >
+                  View Activity →
+                </button>
+              </div>
+            </div>
+          </div>
+        </Section>
+
+        <Section icon={Trash2} title="Data Retention" className="lg:col-span-2">
           <div className="divide-y divide-line/60">
             <Row
               label="Keep history for"
@@ -376,7 +503,10 @@ export function SettingsPage() {
                 <option value="365">Last 365 days</option>
               </select>
             </Row>
-            <Row label="Prune now" description={`Apply the ${Number(retention) > 0 ? `${retention}-day` : ""} retention immediately.`}>
+            <Row
+              label="Prune now"
+              description={`Apply the ${Number(retention) > 0 ? `${retention}-day` : ""} retention immediately.`}
+            >
               <button
                 onClick={() => void onPruneNow()}
                 disabled={pruning || retention === "0"}
@@ -390,9 +520,13 @@ export function SettingsPage() {
 
         <Section icon={Info} title="About" className="lg:col-span-2">
           <div className="space-y-1 py-2 text-[12px] leading-relaxed text-muted first:pt-1 last:pb-1">
-            <div>Aegis {appVersion} · Tauri 2 + React + SQLite</div>
-            <div>Local database: app data dir · aegis.db</div>
-            <div>All RPC, mint, NFT, and eligibility calls run from this machine.</div>
+            <div className="font-medium text-fg">
+              Aegis {appVersion} · Velox Edition · Tauri 2 + React 19 + SQLite
+            </div>
+            <div>Local database: AppData\Roaming\com.aegis.suite\aegis.db (WAL mode enabled)</div>
+            <div>
+              All RPC, Seaport, Relay Swap, NFT sync, and eligibility calls run directly from this machine.
+            </div>
           </div>
         </Section>
       </div>
