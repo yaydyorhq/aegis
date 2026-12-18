@@ -46,6 +46,12 @@ hex = "0.4"
 tauri-plugin-notification = "2.5.1"
 
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]
 codegen-units = 1
