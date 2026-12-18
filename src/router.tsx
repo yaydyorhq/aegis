@@ -7,6 +7,10 @@ import { MintingPage } from "./pages/Minting";
 import { EligibleCheckPage } from "./pages/EligibleCheck";
 import { NftCheckerPage } from "./pages/NftChecker";
 import { GalleryPage } from "./pages/Gallery";
+import { TransferPage } from "./pages/Transfer";
+import { BulkSellPage } from "./pages/BulkSell";
+import { InstantSellPage } from "./pages/InstantSell";
+import { SwapPage } from "./pages/Swap";
 import { PnlPage } from "./pages/Pnl";
 import { ChainsRpcPage } from "./pages/ChainsRpc";
 import { ApiSettingsPage } from "./pages/ApiSettings";
@@ -34,6 +38,10 @@ export const router = createBrowserRouter([
       { path: "/eligible", element: <EligibleCheckPage /> },
       { path: "/nft-checker", element: <NftCheckerPage /> },
       { path: "/gallery", element: <GalleryPage /> },
+      { path: "/transfer", element: <TransferPage /> },
+      { path: "/bulk-sell", element: <BulkSellPage /> },
+      { path: "/instant-sell", element: <InstantSellPage /> },
+      { path: "/swap", element: <SwapPage /> },
       { path: "/pnl", element: <PnlPage /> },
       { path: "/chains", element: <ChainsRpcPage /> },
       { path: "/api-settings", element: <ApiSettingsPage /> },
