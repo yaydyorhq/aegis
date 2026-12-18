@@ -1,11 +1,28 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { ChartNoAxesCombined, History } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useSearchParams } from "react-router-dom";
+import {
+  Calendar,
+  ChartNoAxesCombined,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Copy,
+  Download,
+  History,
+  Image as ImageIcon,
+  Infinity as InfinityIcon,
+  RefreshCw,
+  Share2,
+  Trash2,
+} from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { ipc } from "../lib/ipc";
 import type {
   ChainRow,
+  CollectionPnlRecordRow,
   CollectionPnlResult,
   CollectionPnlRow,
+  EthUsdtQuote,
   PnlHistoryRow,
   PnlResult,
 } from "../lib/types";
@@ -18,7 +35,34 @@ import {
 } from "../store/app";
 
 type GroupFilter = number | "all" | "ungrouped";
-type PnlTab = "collection" | "portfolio";
+type PnlTab = "collection" | "card" | "monthly" | "lifetime" | "portfolio";
+
+function parseEthNum(v: string | null | undefined): number {
+  if (!v) return 0;
+  const cleaned = v.replace(/,/g, "").trim();
+  const n = Number(cleaned);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function fmtSignedEth(n: number): string {
+  if (!Number.isFinite(n) || Math.abs(n) < 1e-9) return "0";
+  const sign = n > 0 ? "+" : "-";
+  const abs = Math.abs(n);
+  return `${sign}${abs >= 100 ? abs.toFixed(2) : abs >= 1 ? abs.toFixed(4) : abs.toFixed(5).replace(/0+$/, "").replace(/\.$/, "")}`;
+}
+
+function fmtUsd(ethVal: number, ethPriceUsd: number | null): string {
+  if (ethPriceUsd == null || !Number.isFinite(ethPriceUsd) || ethPriceUsd <= 0) {
+    return "—";
+  }
+  const usd = ethVal * ethPriceUsd;
+  const sign = usd > 0.005 ? "+" : usd < -0.005 ? "-" : "";
+  const abs = Math.abs(usd);
+  return `${sign}$${abs.toLocaleString(undefined, {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
+}
 
 function flowClass(v: string): string {
   if (v.startsWith("+")) return "text-ok";
@@ -60,7 +104,13 @@ interface CollectionProgress {
   total: number;
 }
 
-function CollectionTab() {
+function CollectionTab({
+  onOpenCard,
+  ethUsd,
+}: {
+  onOpenCard: (res: CollectionPnlResult) => void;
+  ethUsd: number | null;
+}) {
   const { wallets, groups, load: loadWallets } = useWalletStore();
   const [chains, setChains] = useState<ChainRow[]>([]);
   const [chainId, setChainId] = useState("");
@@ -367,6 +417,25 @@ function CollectionTab() {
 
       {result ? (
         <>
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-[14px] border border-line bg-card px-4 py-3">
+            <div>
+              <div className="text-[14px] font-semibold">
+                {shortAddress(result.contract, 6)}
+              </div>
+              <div className="font-mono text-[11px] text-muted">
+                {result.contract} · blocks {result.from_block.toLocaleString()}–
+                {result.to_block.toLocaleString()}
+              </div>
+            </div>
+            <button
+              onClick={() => onOpenCard(result)}
+              className="flex items-center gap-1.5 rounded-lg border border-accent/50 bg-accent/10 px-3 py-1.5 text-[12px] font-semibold text-accent hover:bg-accent/20"
+            >
+              <Share2 className="h-3.5 w-3.5" />
+              Open in PnL Card
+            </button>
+          </div>
+
           {/* header cards */}
           <div className="grid grid-cols-1 gap-4 md:grid-cols-4">
             <div className="rounded-[14px] border border-line bg-card p-4">
@@ -399,6 +468,9 @@ function CollectionTab() {
                 </span>
               </div>
               <div className="mt-0.5 text-[11px] text-muted">
+                {t?.net_eth != null && ethUsd
+                  ? `${fmtUsd(parseEthNum(t.net_eth), ethUsd)} · `
+                  : ""}
                 realized + unrealized − gas
               </div>
             </div>
@@ -1002,17 +1074,1504 @@ function PortfolioTab() {
   );
 }
 
+// ───────────────────────── PnL Card tab (Landscape 959×600 & Portrait 600×959) ─────────────────────────
+
+type CardOrientation = "landscape" | "portrait";
+type CardThemeKey = "obsidian" | "emerald" | "crimson" | "indigo";
+
+const CARD_THEMES: Record<
+  CardThemeKey,
+  { label: string; stops: [string, string, string]; glow: string }
+> = {
+  obsidian: {
+    label: "Velox Obsidian",
+    stops: ["#090b10", "#101521", "#07090e"],
+    glow: "rgba(91, 138, 255, 0.22)",
+  },
+  emerald: {
+    label: "Emerald Cyber",
+    stops: ["#06110e", "#0b221a", "#050c09"],
+    glow: "rgba(34, 197, 94, 0.26)",
+  },
+  crimson: {
+    label: "Crimson Dusk",
+    stops: ["#14080c", "#240e16", "#0b0507"],
+    glow: "rgba(244, 63, 94, 0.24)",
+  },
+  indigo: {
+    label: "Royal Indigo",
+    stops: ["#0b0918", "#171332", "#070610"],
+    glow: "rgba(139, 92, 246, 0.26)",
+  },
+};
+
+interface CardFields {
+  collectionName: string;
+  subtitle: string;
+  nativeSymbol: string;
+  netEth: number;
+  realizedEth: number;
+  unrealizedEth: number;
+  investedEth: number;
+  roiPct: number | null;
+  holding: number;
+  sold: number;
+}
+
+function fieldsFromResult(res: CollectionPnlResult): CardFields {
+  const t = res.totals;
+  const spent = parseEthNum(t.spent_eth);
+  const gas = parseEthNum(t.gas_eth);
+  const realized = parseEthNum(t.realized_eth);
+  const unrealized = parseEthNum(t.unrealized_eth);
+  const net =
+    t.net_eth != null ? parseEthNum(t.net_eth) : realized + unrealized - gas;
+  return {
+    collectionName: shortAddress(res.contract, 6),
+    subtitle: `${t.wallets} wallet${t.wallets === 1 ? "" : "s"} · ${shortAddress(res.contract, 4)}`,
+    nativeSymbol: res.native_symbol || "ETH",
+    netEth: net,
+    realizedEth: realized,
+    unrealizedEth: unrealized,
+    investedEth: spent + gas,
+    roiPct: t.roi_pct,
+    holding: t.balance,
+    sold: t.sold,
+  };
+}
+
+function drawRoundedRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number,
+) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+function PnlCardTab({
+  records,
+  initialResult,
+  ethUsd,
+  onReloadRecords,
+}: {
+  records: CollectionPnlRecordRow[];
+  initialResult: CollectionPnlResult | null;
+  ethUsd: number | null;
+  onReloadRecords: () => void;
+}) {
+  const [orientation, setOrientation] = useState<CardOrientation>("landscape");
+  const [cardTheme, setCardTheme] = useState<CardThemeKey>("obsidian");
+  const [copiedCard, setCopiedCard] = useState(false);
+  const [selectedRecordId, setSelectedRecordId] = useState<string>("latest");
+  const [fields, setFields] = useState<CardFields>(() => {
+    if (initialResult) return fieldsFromResult(initialResult);
+    if (records[0]?.result) return fieldsFromResult(records[0].result);
+    return {
+      collectionName: "Aegis Genesis",
+      subtitle: "Multi-Wallet Execution",
+      nativeSymbol: "ETH",
+      netEth: 1.425,
+      realizedEth: 0.95,
+      unrealizedEth: 0.51,
+      investedEth: 0.38,
+      roiPct: 375.0,
+      holding: 4,
+      sold: 6,
+    };
+  });
+
+  // Custom background state
+  const [bgDataUrl, setBgDataUrl] = useState<string | null>(() =>
+    localStorage.getItem("pnl.cardBg"),
+  );
+  const [bgScale, setBgScale] = useState<number>(115);
+  const [bgOffset, setBgOffset] = useState<{ x: number; y: number }>({
+    x: 0,
+    y: 0,
+  });
+  const [overlayOpacity, setOverlayOpacity] = useState<number>(72);
+  const [dragging, setDragging] = useState(false);
+  const dragStart = useRef<{ x: number; y: number; ox: number; oy: number }>({
+    x: 0,
+    y: 0,
+    ox: 0,
+    oy: 0,
+  });
+  const bgImgRef = useRef<HTMLImageElement | null>(null);
+  const [bgVersion, setBgVersion] = useState(0);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    if (initialResult) {
+      setFields(fieldsFromResult(initialResult));
+      setSelectedRecordId("latest");
+    }
+  }, [initialResult]);
+
+  useEffect(() => {
+    if (!bgDataUrl) {
+      bgImgRef.current = null;
+      setBgVersion((v) => v + 1);
+      return;
+    }
+    let cancelled = false;
+    const img = new Image();
+    img.onload = () => {
+      if (cancelled) return;
+      bgImgRef.current = img;
+      setBgVersion((v) => v + 1);
+    };
+    img.src = bgDataUrl;
+    return () => {
+      cancelled = true;
+    };
+  }, [bgDataUrl]);
+
+  const width = orientation === "landscape" ? 959 : 600;
+  const height = orientation === "landscape" ? 600 : 959;
+
+  const renderCardCanvas = useCallback(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const dpr = 2;
+    canvas.width = width * dpr;
+    canvas.height = height * dpr;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    ctx.save();
+    ctx.scale(dpr, dpr);
+
+    // 1. Base background
+    const activeTheme = CARD_THEMES[cardTheme];
+    const baseGrad = ctx.createLinearGradient(0, 0, width, height);
+    baseGrad.addColorStop(0, activeTheme.stops[0]);
+    baseGrad.addColorStop(0.5, activeTheme.stops[1]);
+    baseGrad.addColorStop(1, activeTheme.stops[2]);
+    ctx.fillStyle = baseGrad;
+    ctx.fillRect(0, 0, width, height);
+
+    // 2. Optional custom background image with scale & drag offset
+    const img = bgImgRef.current;
+    if (img && img.width > 0 && img.height > 0) {
+      const coverScale = Math.max(width / img.width, height / img.height);
+      const finalScale = coverScale * (bgScale / 100);
+      const drawW = img.width * finalScale;
+      const drawH = img.height * finalScale;
+      const drawX = (width - drawW) / 2 + bgOffset.x;
+      const drawY = (height - drawH) / 2 + bgOffset.y;
+      ctx.drawImage(img, drawX, drawY, drawW, drawH);
+    } else {
+      // Subtle glow orbs when no custom image is set
+      const glow = ctx.createRadialGradient(
+        width * 0.8,
+        height * 0.2,
+        20,
+        width * 0.8,
+        height * 0.2,
+        width * 0.65,
+      );
+      const isPos = fields.netEth >= 0;
+      glow.addColorStop(
+        0,
+        cardTheme === "obsidian"
+          ? isPos
+            ? "rgba(34, 197, 94, 0.22)"
+            : "rgba(239, 68, 68, 0.22)"
+          : activeTheme.glow,
+      );
+      glow.addColorStop(1, "rgba(0, 0, 0, 0)");
+      ctx.fillStyle = glow;
+      ctx.fillRect(0, 0, width, height);
+    }
+
+    // 3. Dark vignette / overlay
+    const alpha = Math.max(0.15, Math.min(0.95, overlayOpacity / 100));
+    const overlayGrad = ctx.createLinearGradient(0, 0, 0, height);
+    overlayGrad.addColorStop(0, `rgba(7, 9, 14, ${alpha * 0.75})`);
+    overlayGrad.addColorStop(0.55, `rgba(7, 9, 14, ${alpha * 0.88})`);
+    overlayGrad.addColorStop(1, `rgba(7, 9, 14, ${Math.min(0.98, alpha * 1.1)})`);
+    ctx.fillStyle = overlayGrad;
+    ctx.fillRect(0, 0, width, height);
+
+    // Subtle outer frame border
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.12)";
+    ctx.lineWidth = 2;
+    drawRoundedRect(ctx, 16, 16, width - 32, height - 32, 24);
+    ctx.stroke();
+
+    const pad = orientation === "landscape" ? 52 : 44;
+    const isPos = fields.netEth >= 0;
+    const heroColor = isPos ? "#4ade80" : "#f87171";
+
+    // 4. Header: Brand pill + Collection name
+    ctx.fillStyle = "rgba(255, 255, 255, 0.08)";
+    drawRoundedRect(ctx, pad, pad, 148, 34, 17);
+    ctx.fill();
+    ctx.fillStyle = "#e2e8f0";
+    ctx.font = "600 13px 'JetBrains Mono', monospace";
+    ctx.fillText("AEGIS · VELOX", pad + 18, pad + 22);
+
+    if (ethUsd && ethUsd > 0) {
+      const priceTag = `ETH $${ethUsd.toLocaleString(undefined, { maximumFractionDigits: 0 })}`;
+      ctx.font = "500 13px 'JetBrains Mono', monospace";
+      const tw = ctx.measureText(priceTag).width;
+      ctx.fillStyle = "rgba(255, 255, 255, 0.07)";
+      drawRoundedRect(ctx, width - pad - tw - 28, pad, tw + 28, 34, 17);
+      ctx.fill();
+      ctx.fillStyle = "#94a3b8";
+      ctx.fillText(priceTag, width - pad - tw - 14, pad + 22);
+    }
+
+    // Collection title & subtitle
+    const titleY = orientation === "landscape" ? pad + 86 : pad + 96;
+    ctx.fillStyle = "#f8fafc";
+    ctx.font =
+      orientation === "landscape"
+        ? "700 38px Inter, system-ui, sans-serif"
+        : "700 34px Inter, system-ui, sans-serif";
+    ctx.fillText(fields.collectionName || "Collection", pad, titleY);
+
+    ctx.fillStyle = "#94a3b8";
+    ctx.font = "500 16px 'JetBrains Mono', monospace";
+    ctx.fillText(fields.subtitle || "", pad, titleY + 30);
+
+    // 5. Hero Net PnL section
+    const heroLabelY = orientation === "landscape" ? titleY + 88 : titleY + 110;
+    ctx.fillStyle = "#94a3b8";
+    ctx.font = "600 13px 'JetBrains Mono', monospace";
+    ctx.fillText("TOTAL NET PNL", pad, heroLabelY);
+
+    const heroValueY =
+      orientation === "landscape" ? heroLabelY + 68 : heroLabelY + 66;
+    const netText = `${fmtSignedEth(fields.netEth)} ${fields.nativeSymbol}`;
+    ctx.fillStyle = heroColor;
+    ctx.font =
+      orientation === "landscape"
+        ? "800 64px 'JetBrains Mono', monospace"
+        : "800 54px 'JetBrains Mono', monospace";
+    ctx.fillText(netText, pad, heroValueY);
+
+    // ROI pill + USD subtitle
+    const subHeroY = heroValueY + 36;
+    let roiEndX = pad;
+    if (fields.roiPct != null && Number.isFinite(fields.roiPct)) {
+      const roiStr = `${fields.roiPct >= 0 ? "+" : ""}${fields.roiPct.toFixed(1)}% ROI`;
+      ctx.font = "700 16px 'JetBrains Mono', monospace";
+      const rw = ctx.measureText(roiStr).width + 28;
+      ctx.fillStyle =
+        fields.roiPct >= 0
+          ? "rgba(74, 222, 128, 0.16)"
+          : "rgba(248, 113, 113, 0.16)";
+      drawRoundedRect(ctx, pad, subHeroY - 22, rw, 32, 10);
+      ctx.fill();
+      ctx.fillStyle = fields.roiPct >= 0 ? "#4ade80" : "#f87171";
+      ctx.fillText(roiStr, pad + 14, subHeroY);
+      roiEndX = pad + rw + 16;
+    }
+
+    if (ethUsd && ethUsd > 0) {
+      ctx.fillStyle = "#cbd5e1";
+      ctx.font = "600 20px 'JetBrains Mono', monospace";
+      ctx.fillText(fmtUsd(fields.netEth, ethUsd), roiEndX, subHeroY);
+    }
+
+    // 6. Four stat boxes at the bottom
+    const statItems = [
+      {
+        label: "REALIZED PNL",
+        val: `${fmtSignedEth(fields.realizedEth)} ${fields.nativeSymbol}`,
+        sub: ethUsd ? fmtUsd(fields.realizedEth, ethUsd) : "",
+        color: fields.realizedEth >= 0 ? "#4ade80" : "#f87171",
+      },
+      {
+        label: "UNREALIZED PNL",
+        val: `${fmtSignedEth(fields.unrealizedEth)} ${fields.nativeSymbol}`,
+        sub: ethUsd ? fmtUsd(fields.unrealizedEth, ethUsd) : "",
+        color: fields.unrealizedEth >= 0 ? "#4ade80" : "#f87171",
+      },
+      {
+        label: "TOTAL INVESTED",
+        val: `${fields.investedEth.toFixed(4).replace(/0+$/, "").replace(/\.$/, "") || "0"} ${fields.nativeSymbol}`,
+        sub: ethUsd ? fmtUsd(fields.investedEth, ethUsd) : "Spent + Gas",
+        color: "#f8fafc",
+      },
+      {
+        label: "POSITION",
+        val: `${fields.holding} Held · ${fields.sold} Sold`,
+        sub: "NFT Inventory",
+        color: "#f8fafc",
+      },
+    ];
+
+    if (orientation === "landscape") {
+      const boxY = height - pad - 118;
+      const gap = 16;
+      const boxW = (width - pad * 2 - gap * 3) / 4;
+      const boxH = 112;
+      statItems.forEach((st, idx) => {
+        const bx = pad + idx * (boxW + gap);
+        ctx.fillStyle = "rgba(15, 23, 42, 0.72)";
+        drawRoundedRect(ctx, bx, boxY, boxW, boxH, 16);
+        ctx.fill();
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.09)";
+        ctx.lineWidth = 1;
+        ctx.stroke();
+
+        ctx.fillStyle = "#94a3b8";
+        ctx.font = "600 11px 'JetBrains Mono', monospace";
+        ctx.fillText(st.label, bx + 18, boxY + 30);
+
+        ctx.fillStyle = st.color;
+        ctx.font = "700 20px 'JetBrains Mono', monospace";
+        ctx.fillText(st.val, bx + 18, boxY + 64);
+
+        if (st.sub) {
+          ctx.fillStyle = "#64748b";
+          ctx.font = "500 13px 'JetBrains Mono', monospace";
+          ctx.fillText(st.sub, bx + 18, boxY + 90);
+        }
+      });
+    } else {
+      // Portrait: 2×2 grid at bottom
+      const gap = 16;
+      const boxW = (width - pad * 2 - gap) / 2;
+      const boxH = 118;
+      const startY = height - pad - boxH * 2 - gap;
+      statItems.forEach((st, idx) => {
+        const col = idx % 2;
+        const row = Math.floor(idx / 2);
+        const bx = pad + col * (boxW + gap);
+        const by = startY + row * (boxH + gap);
+        ctx.fillStyle = "rgba(15, 23, 42, 0.72)";
+        drawRoundedRect(ctx, bx, by, boxW, boxH, 16);
+        ctx.fill();
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.09)";
+        ctx.lineWidth = 1;
+        ctx.stroke();
+
+        ctx.fillStyle = "#94a3b8";
+        ctx.font = "600 11px 'JetBrains Mono', monospace";
+        ctx.fillText(st.label, bx + 18, by + 32);
+
+        ctx.fillStyle = st.color;
+        ctx.font = "700 21px 'JetBrains Mono', monospace";
+        ctx.fillText(st.val, bx + 18, by + 66);
+
+        if (st.sub) {
+          ctx.fillStyle = "#64748b";
+          ctx.font = "500 13px 'JetBrains Mono', monospace";
+          ctx.fillText(st.sub, bx + 18, by + 94);
+        }
+      });
+    }
+
+    ctx.restore();
+  }, [
+    width,
+    height,
+    bgScale,
+    bgOffset,
+    overlayOpacity,
+    fields,
+    orientation,
+    ethUsd,
+    cardTheme,
+  ]);
+
+  useEffect(() => {
+    renderCardCanvas();
+  }, [renderCardCanvas, bgVersion]);
+
+  function onSelectRecord(val: string) {
+    setSelectedRecordId(val);
+    if (val === "latest" && initialResult) {
+      setFields(fieldsFromResult(initialResult));
+      return;
+    }
+    const found = records.find((r) => String(r.id) === val);
+    if (found?.result) {
+      setFields(fieldsFromResult(found.result));
+    }
+  }
+
+  function onUploadBg(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const url = String(reader.result || "");
+      setBgDataUrl(url);
+      setBgOffset({ x: 0, y: 0 });
+      try {
+        localStorage.setItem("pnl.cardBg", url);
+      } catch {
+        // Ignore storage quota errors for large images
+      }
+    };
+    reader.readAsDataURL(file);
+  }
+
+  function clearBg() {
+    setBgDataUrl(null);
+    setBgOffset({ x: 0, y: 0 });
+    localStorage.removeItem("pnl.cardBg");
+    renderCardCanvas();
+  }
+
+  function downloadPng() {
+    renderCardCanvas();
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const url = canvas.toDataURL("image/png");
+    const a = document.createElement("a");
+    const slug = (fields.collectionName || "pnl")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-");
+    a.href = url;
+    a.download = `aegis-pnl-${slug}-${orientation}.png`;
+    a.click();
+  }
+
+  function copyPngToClipboard() {
+    renderCardCanvas();
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    canvas.toBlob((blob) => {
+      if (!blob) return;
+      void navigator.clipboard
+        .write([new ClipboardItem({ "image/png": blob })])
+        .then(() => {
+          setCopiedCard(true);
+          setTimeout(() => setCopiedCard(false), 1800);
+        })
+        .catch(() => {
+          // ignore if clipboard write unsupported
+        });
+    }, "image/png");
+  }
+
+  return (
+    <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
+      {/* Left controls */}
+      <div className="space-y-4 xl:col-span-5">
+        <div className="rounded-[14px] border border-line bg-card p-4 space-y-3">
+          <div className="flex items-center justify-between">
+            <div className="text-[13px] font-semibold">Card Source & Orientation</div>
+            <button
+              onClick={onReloadRecords}
+              className="flex items-center gap-1 text-[11px] text-muted hover:text-fg"
+            >
+              <RefreshCw className="h-3 w-3" /> Refresh scans
+            </button>
+          </div>
+
+          <div className="flex gap-2">
+            <button
+              onClick={() => setOrientation("landscape")}
+              className={`flex-1 rounded-lg border px-3 py-2 text-[12px] font-semibold ${
+                orientation === "landscape"
+                  ? "border-accent bg-accent/15 text-fg"
+                  : "border-line bg-bg text-muted"
+              }`}
+            >
+              Landscape (959 × 600)
+            </button>
+            <button
+              onClick={() => setOrientation("portrait")}
+              className={`flex-1 rounded-lg border px-3 py-2 text-[12px] font-semibold ${
+                orientation === "portrait"
+                  ? "border-accent bg-accent/15 text-fg"
+                  : "border-line bg-bg text-muted"
+              }`}
+            >
+              Portrait (600 × 959)
+            </button>
+          </div>
+
+          <label className="flex flex-col gap-1 text-[11px] text-muted">
+            Populate from stored scan
+            <select
+              value={selectedRecordId}
+              onChange={(e) => onSelectRecord(e.target.value)}
+              className={selectCls}
+            >
+              {initialResult ? (
+                <option value="latest">
+                  Current scan ({shortAddress(initialResult.contract, 6)})
+                </option>
+              ) : null}
+              <option value="custom">Custom / Manual values</option>
+              {records.map((r) => (
+                <option key={r.id} value={String(r.id)}>
+                  {shortAddress(r.contract, 6)} · Net{" "}
+                  {r.result.totals.net_eth ? formatEth(r.result.totals.net_eth) : "0"} ·{" "}
+                  {new Date(r.scanned_at).toLocaleDateString()}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <div className="grid grid-cols-2 gap-2">
+            <label className="flex flex-col gap-1 text-[11px] text-muted">
+              Collection Title
+              <input
+                value={fields.collectionName}
+                onChange={(e) =>
+                  setFields({ ...fields, collectionName: e.target.value })
+                }
+                className={inputCls}
+              />
+            </label>
+            <label className="flex flex-col gap-1 text-[11px] text-muted">
+              Subtitle
+              <input
+                value={fields.subtitle}
+                onChange={(e) =>
+                  setFields({ ...fields, subtitle: e.target.value })
+                }
+                className={inputCls}
+              />
+            </label>
+            <label className="flex flex-col gap-1 text-[11px] text-muted">
+              Net PnL ({fields.nativeSymbol})
+              <input
+                type="number"
+                step="0.001"
+                value={fields.netEth}
+                onChange={(e) =>
+                  setFields({ ...fields, netEth: Number(e.target.value) || 0 })
+                }
+                className={`${inputCls} font-mono`}
+              />
+            </label>
+            <label className="flex flex-col gap-1 text-[11px] text-muted">
+              ROI %
+              <input
+                type="number"
+                step="0.1"
+                value={fields.roiPct ?? ""}
+                onChange={(e) =>
+                  setFields({
+                    ...fields,
+                    roiPct:
+                      e.target.value === "" ? null : Number(e.target.value),
+                  })
+                }
+                className={`${inputCls} font-mono`}
+              />
+            </label>
+            <label className="flex flex-col gap-1 text-[11px] text-muted">
+              Realized ({fields.nativeSymbol})
+              <input
+                type="number"
+                step="0.001"
+                value={fields.realizedEth}
+                onChange={(e) =>
+                  setFields({
+                    ...fields,
+                    realizedEth: Number(e.target.value) || 0,
+                  })
+                }
+                className={`${inputCls} font-mono`}
+              />
+            </label>
+            <label className="flex flex-col gap-1 text-[11px] text-muted">
+              Unrealized ({fields.nativeSymbol})
+              <input
+                type="number"
+                step="0.001"
+                value={fields.unrealizedEth}
+                onChange={(e) =>
+                  setFields({
+                    ...fields,
+                    unrealizedEth: Number(e.target.value) || 0,
+                  })
+                }
+                className={`${inputCls} font-mono`}
+              />
+            </label>
+            <label className="flex flex-col gap-1 text-[11px] text-muted">
+              Invested ({fields.nativeSymbol})
+              <input
+                type="number"
+                step="0.001"
+                value={fields.investedEth}
+                onChange={(e) =>
+                  setFields({
+                    ...fields,
+                    investedEth: Number(e.target.value) || 0,
+                  })
+                }
+                className={`${inputCls} font-mono`}
+              />
+            </label>
+            <div className="grid grid-cols-2 gap-1.5">
+              <label className="flex flex-col gap-1 text-[11px] text-muted">
+                Held
+                <input
+                  type="number"
+                  value={fields.holding}
+                  onChange={(e) =>
+                    setFields({
+                      ...fields,
+                      holding: Number(e.target.value) || 0,
+                    })
+                  }
+                  className={`${inputCls} font-mono`}
+                />
+              </label>
+              <label className="flex flex-col gap-1 text-[11px] text-muted">
+                Sold
+                <input
+                  type="number"
+                  value={fields.sold}
+                  onChange={(e) =>
+                    setFields({ ...fields, sold: Number(e.target.value) || 0 })
+                  }
+                  className={`${inputCls} font-mono`}
+                />
+              </label>
+            </div>
+          </div>
+        </div>
+
+        {/* Custom Background Artwork controls */}
+        <div className="rounded-[14px] border border-line bg-card p-4 space-y-3">
+          <div className="flex items-center justify-between">
+            <div className="text-[13px] font-semibold">Custom Background Image</div>
+            {bgDataUrl ? (
+              <button
+                onClick={clearBg}
+                className="text-[11px] text-danger hover:underline"
+              >
+                Remove image
+              </button>
+            ) : null}
+          </div>
+          <label className="flex cursor-pointer items-center justify-center gap-2 rounded-lg border border-dashed border-line bg-bg px-3 py-2.5 text-[12px] text-muted hover:border-accent hover:text-fg">
+            <ImageIcon className="h-4 w-4" />
+            <span>Upload background image (PNG / JPG / WebP)</span>
+            <input
+              type="file"
+              accept="image/*"
+              onChange={onUploadBg}
+              className="hidden"
+            />
+          </label>
+          <div className="grid grid-cols-2 gap-3">
+            <label className="flex flex-col gap-1 text-[11px] text-muted">
+              <span>Zoom ({bgScale}%)</span>
+              <input
+                type="range"
+                min={60}
+                max={240}
+                value={bgScale}
+                onChange={(e) => setBgScale(Number(e.target.value))}
+              />
+            </label>
+            <label className="flex flex-col gap-1 text-[11px] text-muted">
+              <span>Dark Overlay ({overlayOpacity}%)</span>
+              <input
+                type="range"
+                min={20}
+                max={95}
+                value={overlayOpacity}
+                onChange={(e) => setOverlayOpacity(Number(e.target.value))}
+              />
+            </label>
+          </div>
+          <div className="text-[11px] text-muted">
+            Tip: Drag directly on the card preview to reposition the background image.
+          </div>
+
+          <div className="pt-1">
+            <div className="mb-1.5 text-[11px] text-muted">Card Color Theme</div>
+            <div className="grid grid-cols-2 gap-1.5">
+              {(Object.keys(CARD_THEMES) as CardThemeKey[]).map((key) => {
+                const active = cardTheme === key;
+                return (
+                  <button
+                    key={key}
+                    onClick={() => setCardTheme(key)}
+                    className={`rounded-lg border px-2.5 py-1.5 text-[11.5px] font-medium transition-colors ${
+                      active
+                        ? "border-accent bg-accent/15 text-fg"
+                        : "border-line bg-bg text-muted hover:text-fg"
+                    }`}
+                  >
+                    {CARD_THEMES[key].label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex gap-2">
+          <button
+            onClick={downloadPng}
+            className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-fg px-4 py-3 text-[13px] font-semibold text-bg hover:opacity-90"
+          >
+            <Download className="h-4 w-4" />
+            Download PNG ({width} × {height})
+          </button>
+          <button
+            onClick={copyPngToClipboard}
+            className="flex items-center justify-center gap-1.5 rounded-xl border border-line bg-card px-4 py-3 text-[13px] font-semibold text-fg hover:border-accent hover:text-accent"
+            title="Copy PNG image directly to clipboard"
+          >
+            {copiedCard ? (
+              <>
+                <Check className="h-4 w-4 text-ok" />
+                <span className="text-ok">Copied</span>
+              </>
+            ) : (
+              <>
+                <Copy className="h-4 w-4" />
+                <span>Copy PNG</span>
+              </>
+            )}
+          </button>
+        </div>
+      </div>
+
+      {/* Right live canvas preview */}
+      <div className="flex flex-col items-center justify-center rounded-[14px] border border-line bg-card p-4 xl:col-span-7">
+        <div className="mb-2 flex w-full items-center justify-between text-[11px] text-muted">
+          <span>
+            Live Preview ({width} × {height}px) — drag canvas to pan background
+          </span>
+          {bgOffset.x !== 0 || bgOffset.y !== 0 ? (
+            <button
+              onClick={() => setBgOffset({ x: 0, y: 0 })}
+              className="text-accent hover:underline"
+            >
+              Reset pan
+            </button>
+          ) : null}
+        </div>
+        <div className="flex w-full items-center justify-center overflow-hidden rounded-xl border border-line bg-bg p-3">
+          <canvas
+            ref={canvasRef}
+            onPointerDown={(e) => {
+              setDragging(true);
+              dragStart.current = {
+                x: e.clientX,
+                y: e.clientY,
+                ox: bgOffset.x,
+                oy: bgOffset.y,
+              };
+            }}
+            onPointerMove={(e) => {
+              if (!dragging) return;
+              const dx = e.clientX - dragStart.current.x;
+              const dy = e.clientY - dragStart.current.y;
+              setBgOffset({
+                x: dragStart.current.ox + dx,
+                y: dragStart.current.oy + dy,
+              });
+            }}
+            onPointerUp={() => setDragging(false)}
+            onPointerLeave={() => setDragging(false)}
+            style={{
+              maxWidth: "100%",
+              maxHeight: orientation === "landscape" ? "440px" : "620px",
+              aspectRatio: `${width} / ${height}`,
+              cursor: bgDataUrl ? (dragging ? "grabbing" : "grab") : "default",
+            }}
+            className="rounded-lg shadow-lg"
+          />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ───────────────────────── Monthly PnL tab ─────────────────────────
+
+function ymKey(ms: number): string {
+  const d = new Date(ms);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  return `${y}-${m}`;
+}
+
+function ymdKey(ms: number): string {
+  const d = new Date(ms);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function MonthlyPnlTab({
+  records,
+  ethUsd,
+  onOpenCard,
+  onDeleteRecord,
+}: {
+  records: CollectionPnlRecordRow[];
+  ethUsd: number | null;
+  onOpenCard: (res: CollectionPnlResult) => void;
+  onDeleteRecord: (id: number) => void;
+}) {
+  const [month, setMonth] = useState<string>(() => ymKey(Date.now()));
+  const [selectedDay, setSelectedDay] = useState<string | null>(null);
+  const [query, setQuery] = useState("");
+
+  function shiftMonth(delta: number) {
+    const [yStr, mStr] = month.split("-");
+    const d = new Date(Number(yStr), Number(mStr) - 1 + delta, 1);
+    setMonth(ymKey(d.getTime()));
+    setSelectedDay(null);
+  }
+
+  const monthRecords = useMemo(
+    () => records.filter((r) => ymKey(r.scanned_at) === month),
+    [records, month],
+  );
+
+  // Deduplicate latest scan per collection inside the selected month for monthly totals
+  const latestPerCollectionInMonth = useMemo(() => {
+    const map = new Map<string, CollectionPnlRecordRow>();
+    for (const r of monthRecords) {
+      const k = `${r.chain_id}:${r.contract.toLowerCase()}`;
+      const prev = map.get(k);
+      if (!prev || r.scanned_at > prev.scanned_at) {
+        map.set(k, r);
+      }
+    }
+    return Array.from(map.values());
+  }, [monthRecords]);
+
+  const summary = useMemo(() => {
+    let net = 0;
+    let realized = 0;
+    let unrealized = 0;
+    for (const r of latestPerCollectionInMonth) {
+      net += parseEthNum(r.result.totals.net_eth);
+      realized += parseEthNum(r.result.totals.realized_eth);
+      unrealized += parseEthNum(r.result.totals.unrealized_eth);
+    }
+    return { net, realized, unrealized, count: monthRecords.length };
+  }, [latestPerCollectionInMonth, monthRecords.length]);
+
+  const daysInMonth = useMemo(() => {
+    const [yStr, mStr] = month.split("-");
+    const year = Number(yStr);
+    const mIdx = Number(mStr) - 1;
+    const totalDays = new Date(year, mIdx + 1, 0).getDate();
+    // Deduplicate to the latest scan per (chain_id, contract) per day so
+    // repeated auto-rescans do not inflate daily net PnL totals.
+    const latestPerDayCollection = new Map<
+      string,
+      Map<string, CollectionPnlRecordRow>
+    >();
+    const scanCountByDay = new Map<string, number>();
+    for (const r of monthRecords) {
+      const dayKey = ymdKey(r.scanned_at);
+      scanCountByDay.set(dayKey, (scanCountByDay.get(dayKey) ?? 0) + 1);
+      let byCol = latestPerDayCollection.get(dayKey);
+      if (!byCol) {
+        byCol = new Map();
+        latestPerDayCollection.set(dayKey, byCol);
+      }
+      const colKey = `${r.chain_id}:${r.contract.toLowerCase()}`;
+      const prev = byCol.get(colKey);
+      if (!prev || r.scanned_at > prev.scanned_at) {
+        byCol.set(colKey, r);
+      }
+    }
+    const list: Array<{ day: number; key: string; net: number; count: number }> =
+      [];
+    for (let d = 1; d <= totalDays; d++) {
+      const key = `${month}-${String(d).padStart(2, "0")}`;
+      const byCol = latestPerDayCollection.get(key);
+      let net = 0;
+      if (byCol) {
+        for (const r of byCol.values()) {
+          net += parseEthNum(r.result.totals.net_eth);
+        }
+      }
+      list.push({ day: d, key, net, count: scanCountByDay.get(key) ?? 0 });
+    }
+    return list;
+  }, [month, monthRecords]);
+
+  const filteredTable = useMemo(() => {
+    return monthRecords.filter((r) => {
+      if (selectedDay && ymdKey(r.scanned_at) !== selectedDay) return false;
+      if (query.trim()) {
+        const q = query.trim().toLowerCase();
+        if (!r.contract.toLowerCase().includes(q)) {
+          return false;
+        }
+      }
+      return true;
+    });
+  }, [monthRecords, selectedDay, query]);
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <button
+            onClick={() => shiftMonth(-1)}
+            className="rounded-lg border border-line bg-card p-2 hover:border-accent"
+          >
+            <ChevronLeft className="h-4 w-4" />
+          </button>
+          <div className="flex items-center gap-2 rounded-lg border border-line bg-card px-3 py-1.5 font-mono text-[13px] font-semibold">
+            <Calendar className="h-4 w-4 text-accent" />
+            {month}
+          </div>
+          <button
+            onClick={() => shiftMonth(1)}
+            className="rounded-lg border border-line bg-card p-2 hover:border-accent"
+          >
+            <ChevronRight className="h-4 w-4" />
+          </button>
+          <button
+            onClick={() => {
+              setMonth(ymKey(Date.now()));
+              setSelectedDay(null);
+            }}
+            className="rounded-lg border border-line bg-card px-2.5 py-1.5 text-[12px] text-muted hover:text-fg"
+          >
+            This Month
+          </button>
+        </div>
+
+        <input
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder="Filter by collection name or 0x contract…"
+          className={`${inputCls} min-w-[260px]`}
+        />
+      </div>
+
+      {/* Monthly summary cards */}
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-4">
+        <div className="rounded-[14px] border border-line bg-card p-4">
+          <div className="text-[12px] text-muted">Monthly Net PnL</div>
+          <div
+            className={`mt-1 font-mono text-[20px] font-semibold ${
+              summary.net >= 0 ? "text-ok" : "text-danger"
+            }`}
+          >
+            {fmtSignedEth(summary.net)} ETH
+          </div>
+          <div className="mt-0.5 text-[11px] text-muted">
+            {fmtUsd(summary.net, ethUsd)} · {latestPerCollectionInMonth.length} collections
+          </div>
+        </div>
+        <div className="rounded-[14px] border border-line bg-card p-4">
+          <div className="text-[12px] text-muted">Monthly Realized</div>
+          <div
+            className={`mt-1 font-mono text-[20px] font-semibold ${
+              summary.realized >= 0 ? "text-ok" : "text-danger"
+            }`}
+          >
+            {fmtSignedEth(summary.realized)} ETH
+          </div>
+          <div className="mt-0.5 text-[11px] text-muted">
+            {fmtUsd(summary.realized, ethUsd)}
+          </div>
+        </div>
+        <div className="rounded-[14px] border border-line bg-card p-4">
+          <div className="text-[12px] text-muted">Monthly Unrealized</div>
+          <div
+            className={`mt-1 font-mono text-[20px] font-semibold ${
+              summary.unrealized >= 0 ? "text-ok" : "text-danger"
+            }`}
+          >
+            {fmtSignedEth(summary.unrealized)} ETH
+          </div>
+          <div className="mt-0.5 text-[11px] text-muted">
+            {fmtUsd(summary.unrealized, ethUsd)}
+          </div>
+        </div>
+        <div className="rounded-[14px] border border-line bg-card p-4">
+          <div className="text-[12px] text-muted">Recorded Scans</div>
+          <div className="mt-1 font-mono text-[20px] font-semibold">
+            {summary.count}
+          </div>
+          <div className="mt-0.5 text-[11px] text-muted">
+            {selectedDay ? `Filtered: ${selectedDay}` : "Click a day below to filter"}
+          </div>
+        </div>
+      </div>
+
+      {/* Daily Calendar Grid */}
+      <div className="rounded-[14px] border border-line bg-card p-4">
+        <div className="mb-2.5 flex items-center justify-between">
+          <div className="text-[12px] font-semibold">
+            Daily Activity ({month})
+          </div>
+          {selectedDay ? (
+            <button
+              onClick={() => setSelectedDay(null)}
+              className="text-[11px] text-accent hover:underline"
+            >
+              Clear day filter ({selectedDay})
+            </button>
+          ) : null}
+        </div>
+        <div className="grid grid-cols-7 gap-1.5 sm:grid-cols-10 md:grid-cols-11 lg:grid-cols-16">
+          {daysInMonth.map((d) => {
+            const active = selectedDay === d.key;
+            const hasScans = d.count > 0;
+            return (
+              <button
+                key={d.key}
+                onClick={() =>
+                  setSelectedDay(active ? null : d.key)
+                }
+                className={`flex flex-col items-start justify-between rounded-lg border p-2 text-left transition ${
+                  active
+                    ? "border-accent bg-accent/15"
+                    : hasScans
+                      ? d.net >= 0
+                        ? "border-ok/40 bg-ok/10 hover:border-ok"
+                        : "border-danger/40 bg-danger/10 hover:border-danger"
+                      : "border-line/60 bg-bg/40 text-muted hover:border-line"
+                }`}
+              >
+                <span className="font-mono text-[10px] text-muted">
+                  D{d.day}
+                </span>
+                <span
+                  className={`mt-1 font-mono text-[11px] font-semibold ${
+                    !hasScans
+                      ? "text-muted/40"
+                      : d.net >= 0
+                        ? "text-ok"
+                        : "text-danger"
+                  }`}
+                >
+                  {hasScans ? fmtSignedEth(d.net) : "—"}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Monthly records table */}
+      <div className="rounded-[14px] border border-line bg-card">
+        <div className="border-b border-line px-4 py-2.5 text-[12px] font-semibold">
+          Scans ({filteredTable.length})
+        </div>
+        {filteredTable.length === 0 ? (
+          <div className="px-4 py-6 text-center text-[13px] text-muted">
+            No Collection PnL scans recorded for this period.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-[13px]">
+              <thead>
+                <tr className="border-b border-line/60 text-left text-[11px] uppercase tracking-wide text-muted">
+                  <th className="px-4 py-2">Date</th>
+                  <th className="px-2 py-2">Collection</th>
+                  <th className="px-2 py-2 text-right">Wallets</th>
+                  <th className="px-2 py-2 text-right">Realized</th>
+                  <th className="px-2 py-2 text-right">Unrealized</th>
+                  <th className="px-2 py-2 text-right">Net PnL</th>
+                  <th className="px-2 py-2 text-right">USD</th>
+                  <th className="px-4 py-2 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {filteredTable.map((r) => {
+                  const t = r.result.totals;
+                  const net = parseEthNum(t.net_eth);
+                  return (
+                    <tr
+                      key={r.id}
+                      className="border-b border-line/40 last:border-0 hover:bg-line/20"
+                    >
+                      <td className="whitespace-nowrap px-4 py-2 font-mono text-[11px] text-muted">
+                        {fmtTime(r.scanned_at)}
+                      </td>
+                      <td className="px-2 py-2">
+                        <div className="font-medium">
+                          {shortAddress(r.contract, 6)}
+                        </div>
+                        <div className="font-mono text-[10px] text-muted">
+                          {r.contract}
+                        </div>
+                      </td>
+                      <td className="px-2 py-2 text-right font-mono">
+                        {t.wallets}
+                      </td>
+                      <td
+                        className={`px-2 py-2 text-right font-mono ${flowClass(
+                          t.realized_eth ?? "0",
+                        )}`}
+                      >
+                        {t.realized_eth ? formatEth(t.realized_eth) : "0"}
+                      </td>
+                      <td
+                        className={`px-2 py-2 text-right font-mono ${flowClass(
+                          t.unrealized_eth ?? "0",
+                        )}`}
+                      >
+                        {t.unrealized_eth ? formatEth(t.unrealized_eth) : "n/a"}
+                      </td>
+                      <td
+                        className={`px-2 py-2 text-right font-mono font-semibold ${
+                          net >= 0 ? "text-ok" : "text-danger"
+                        }`}
+                      >
+                        {t.net_eth ? formatEth(t.net_eth) : "0"}
+                      </td>
+                      <td className="px-2 py-2 text-right font-mono text-[12px] text-muted">
+                        {fmtUsd(net, ethUsd)}
+                      </td>
+                      <td className="px-4 py-2 text-right">
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            onClick={() => onOpenCard(r.result)}
+                            className="rounded border border-line px-2 py-1 text-[11px] hover:border-accent hover:text-accent"
+                          >
+                            Card
+                          </button>
+                          <button
+                            onClick={() => onDeleteRecord(r.id)}
+                            className="rounded border border-line p-1 text-muted hover:border-danger hover:text-danger"
+                            title="Delete scan record"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ───────────────────────── Lifetime PnL tab ─────────────────────────
+
+function LifetimePnlTab({
+  records,
+  ethUsd,
+  onOpenCard,
+  onDeleteRecord,
+}: {
+  records: CollectionPnlRecordRow[];
+  ethUsd: number | null;
+  onOpenCard: (res: CollectionPnlResult) => void;
+  onDeleteRecord: (id: number) => void;
+}) {
+  // Latest scan per (chain_id, contract) represents the current lifetime snapshot of that collection
+  const latestPerCollection = useMemo(() => {
+    const map = new Map<string, CollectionPnlRecordRow>();
+    for (const r of records) {
+      const key = `${r.chain_id}:${r.contract.toLowerCase()}`;
+      const existing = map.get(key);
+      if (!existing || r.scanned_at > existing.scanned_at) {
+        map.set(key, r);
+      }
+    }
+    return Array.from(map.values()).sort(
+      (a, b) =>
+        parseEthNum(b.result.totals.net_eth) -
+        parseEthNum(a.result.totals.net_eth),
+    );
+  }, [records]);
+
+  const totals = useMemo(() => {
+    let net = 0;
+    let realized = 0;
+    let unrealized = 0;
+    let invested = 0;
+    let held = 0;
+    let sold = 0;
+    for (const r of latestPerCollection) {
+      const t = r.result.totals;
+      net += parseEthNum(t.net_eth);
+      realized += parseEthNum(t.realized_eth);
+      unrealized += parseEthNum(t.unrealized_eth);
+      invested += parseEthNum(t.spent_eth) + parseEthNum(t.gas_eth);
+      held += t.balance;
+      sold += t.sold;
+    }
+    return { net, realized, unrealized, invested, held, sold };
+  }, [latestPerCollection]);
+
+  return (
+    <div className="space-y-4">
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-4">
+        <div className="rounded-[14px] border border-line bg-card p-4">
+          <div className="flex items-center gap-1.5 text-[12px] text-muted">
+            <InfinityIcon className="h-3.5 w-3.5 text-accent" />
+            Lifetime Net PnL
+          </div>
+          <div
+            className={`mt-1 font-mono text-[22px] font-semibold ${
+              totals.net >= 0 ? "text-ok" : "text-danger"
+            }`}
+          >
+            {fmtSignedEth(totals.net)} ETH
+          </div>
+          <div className="mt-0.5 text-[11px] text-muted">
+            {fmtUsd(totals.net, ethUsd)} across {latestPerCollection.length} collections
+          </div>
+        </div>
+        <div className="rounded-[14px] border border-line bg-card p-4">
+          <div className="text-[12px] text-muted">Lifetime Realized</div>
+          <div
+            className={`mt-1 font-mono text-[20px] font-semibold ${
+              totals.realized >= 0 ? "text-ok" : "text-danger"
+            }`}
+          >
+            {fmtSignedEth(totals.realized)} ETH
+          </div>
+          <div className="mt-0.5 text-[11px] text-muted">
+            {fmtUsd(totals.realized, ethUsd)} · {totals.sold} NFTs sold
+          </div>
+        </div>
+        <div className="rounded-[14px] border border-line bg-card p-4">
+          <div className="text-[12px] text-muted">Lifetime Unrealized</div>
+          <div
+            className={`mt-1 font-mono text-[20px] font-semibold ${
+              totals.unrealized >= 0 ? "text-ok" : "text-danger"
+            }`}
+          >
+            {fmtSignedEth(totals.unrealized)} ETH
+          </div>
+          <div className="mt-0.5 text-[11px] text-muted">
+            {fmtUsd(totals.unrealized, ethUsd)} · {totals.held} NFTs held
+          </div>
+        </div>
+        <div className="rounded-[14px] border border-line bg-card p-4">
+          <div className="text-[12px] text-muted">Total Capital Deployed</div>
+          <div className="mt-1 font-mono text-[20px] font-semibold">
+            {totals.invested.toFixed(4)} ETH
+          </div>
+          <div className="mt-0.5 text-[11px] text-muted">
+            {fmtUsd(totals.invested, ethUsd)} (Spent + Gas)
+          </div>
+        </div>
+      </div>
+
+      <div className="rounded-[14px] border border-line bg-card">
+        <div className="border-b border-line px-4 py-2.5 text-[12px] font-semibold">
+          Collections Breakdown (Latest Snapshot per Collection · {latestPerCollection.length})
+        </div>
+        {latestPerCollection.length === 0 ? (
+          <div className="px-4 py-6 text-center text-[13px] text-muted">
+            Run a Collection PnL scan to build your lifetime leaderboard.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-[13px]">
+              <thead>
+                <tr className="border-b border-line/60 text-left text-[11px] uppercase tracking-wide text-muted">
+                  <th className="px-4 py-2">Collection</th>
+                  <th className="px-2 py-2 text-right">Last Scan</th>
+                  <th className="px-2 py-2 text-right">Held / Sold</th>
+                  <th className="px-2 py-2 text-right">Realized</th>
+                  <th className="px-2 py-2 text-right">Unrealized</th>
+                  <th className="px-2 py-2 text-right">Net PnL</th>
+                  <th className="px-2 py-2 text-right">USD</th>
+                  <th className="px-4 py-2 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {latestPerCollection.map((r) => {
+                  const t = r.result.totals;
+                  const net = parseEthNum(t.net_eth);
+                  const held = t.balance;
+                  const sold = t.sold;
+                  return (
+                    <tr
+                      key={r.id}
+                      className="border-b border-line/40 last:border-0 hover:bg-line/20"
+                    >
+                      <td className="px-4 py-2">
+                        <div className="font-medium">
+                          {shortAddress(r.contract, 6)}
+                        </div>
+                        <div className="font-mono text-[10px] text-muted">
+                          {r.contract}
+                        </div>
+                      </td>
+                      <td className="px-2 py-2 text-right font-mono text-[11px] text-muted">
+                        {new Date(r.scanned_at).toLocaleDateString()}
+                      </td>
+                      <td className="px-2 py-2 text-right font-mono">
+                        {held} / {sold}
+                      </td>
+                      <td
+                        className={`px-2 py-2 text-right font-mono ${flowClass(
+                          t.realized_eth ?? "0",
+                        )}`}
+                      >
+                        {t.realized_eth ? formatEth(t.realized_eth) : "0"}
+                      </td>
+                      <td
+                        className={`px-2 py-2 text-right font-mono ${flowClass(
+                          t.unrealized_eth ?? "0",
+                        )}`}
+                      >
+                        {t.unrealized_eth ? formatEth(t.unrealized_eth) : "n/a"}
+                      </td>
+                      <td
+                        className={`px-2 py-2 text-right font-mono font-semibold ${
+                          net >= 0 ? "text-ok" : "text-danger"
+                        }`}
+                      >
+                        {t.net_eth ? formatEth(t.net_eth) : "0"}
+                      </td>
+                      <td className="px-2 py-2 text-right font-mono text-[12px] text-muted">
+                        {fmtUsd(net, ethUsd)}
+                      </td>
+                      <td className="px-4 py-2 text-right">
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            onClick={() => onOpenCard(r.result)}
+                            className="rounded border border-line px-2 py-1 text-[11px] hover:border-accent hover:text-accent"
+                          >
+                            Card
+                          </button>
+                          <button
+                            onClick={() => onDeleteRecord(r.id)}
+                            className="rounded border border-line p-1 text-muted hover:border-danger hover:text-danger"
+                            title="Delete scan"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 // ───────────────────────── page ─────────────────────────
 
 export function PnlPage() {
+  const [searchParams, setSearchParams] = useSearchParams();
   const [tab, setTab] = useState<PnlTab>(() => {
+    const param = searchParams.get("tab");
+    if (
+      param === "collection" ||
+      param === "card" ||
+      param === "monthly" ||
+      param === "lifetime" ||
+      param === "portfolio"
+    ) {
+      return param;
+    }
     const saved = localStorage.getItem("pnl.tab");
-    return saved === "portfolio" ? "portfolio" : "collection";
+    if (
+      saved === "card" ||
+      saved === "monthly" ||
+      saved === "lifetime" ||
+      saved === "portfolio"
+    ) {
+      return saved;
+    }
+    return "collection";
   });
+
+  useEffect(() => {
+    const param = searchParams.get("tab");
+    if (
+      param === "collection" ||
+      param === "card" ||
+      param === "monthly" ||
+      param === "lifetime" ||
+      param === "portfolio"
+    ) {
+      setTab(param);
+      localStorage.setItem("pnl.tab", param);
+    }
+  }, [searchParams]);
+
+  const [records, setRecords] = useState<CollectionPnlRecordRow[]>([]);
+  const [cardTarget, setCardTarget] = useState<CollectionPnlResult | null>(null);
+  const [quote, setQuote] = useState<EthUsdtQuote | null>(null);
+  const [loadingQuote, setLoadingQuote] = useState(false);
+
+  const loadRecords = useCallback(async () => {
+    try {
+      const rows = await ipc<CollectionPnlRecordRow[]>("collection_pnl_records", {
+        limit: 250,
+      });
+      setRecords(rows);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const loadQuote = useCallback(async (probe = false) => {
+    setLoadingQuote(true);
+    try {
+      const q = await ipc<EthUsdtQuote>("eth_usdt_quote", { probe });
+      setQuote(q);
+    } catch {
+      // ignore if offline or no CMC key
+    } finally {
+      setLoadingQuote(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadRecords();
+    void loadQuote(false);
+  }, [loadRecords, loadQuote]);
 
   function switchTab(t: PnlTab) {
     setTab(t);
     localStorage.setItem("pnl.tab", t);
+    setSearchParams({ tab: t }, { replace: true });
+    if (t === "monthly" || t === "lifetime" || t === "card") {
+      void loadRecords();
+    }
+  }
+
+  function handleOpenCard(res: CollectionPnlResult) {
+    setCardTarget(res);
+    switchTab("card");
+  }
+
+  async function handleDeleteRecord(id: number) {
+    try {
+      await ipc("collection_pnl_delete", { id });
+      await loadRecords();
+    } catch {
+      // ignore
+    }
   }
 
   const tabCls = (on: boolean) =>
@@ -1020,22 +2579,88 @@ export function PnlPage() {
       on ? "bg-fg text-bg" : "text-muted hover:text-fg"
     }`;
 
+  const ethUsd = quote?.price ?? null;
+
   return (
     <div className="p-6">
       <PageHeader
         suite="Portfolio"
         title="PnL"
-        subtitle="Collection PnL (Tracecard-style, Seaport pricing) plus per-wallet portfolio net flow."
+        subtitle="Collection PnL (Seaport pricing), Shareable PnL Card, Monthly & Lifetime analytics, plus Wallet net flow."
+        action={
+          <button
+            onClick={() => void loadQuote(true)}
+            disabled={loadingQuote}
+            className="flex items-center gap-1.5 rounded-lg border border-line bg-card px-3 py-1.5 font-mono text-[12px] text-muted hover:border-accent hover:text-fg"
+            title="Refresh ETH/USDT spot quote (CoinMarketCap / Coinbase fallback)"
+          >
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${loadingQuote ? "animate-spin" : ""}`}
+            />
+            {ethUsd
+              ? `ETH $${ethUsd.toLocaleString(undefined, { maximumFractionDigits: 2 })} (${quote?.source})`
+              : "ETH/USD quote"}
+          </button>
+        }
       />
-      <div className="mb-4 flex w-fit gap-1 rounded-xl border border-line bg-card p-1">
-        <button className={tabCls(tab === "collection")} onClick={() => switchTab("collection")}>
+      <div className="mb-4 flex flex-wrap w-fit gap-1 rounded-xl border border-line bg-card p-1">
+        <button
+          className={tabCls(tab === "collection")}
+          onClick={() => switchTab("collection")}
+        >
           Collection PnL
         </button>
-        <button className={tabCls(tab === "portfolio")} onClick={() => switchTab("portfolio")}>
-          Portfolio
+        <button
+          className={tabCls(tab === "card")}
+          onClick={() => switchTab("card")}
+        >
+          PnL Card
+        </button>
+        <button
+          className={tabCls(tab === "monthly")}
+          onClick={() => switchTab("monthly")}
+        >
+          Monthly PnL
+        </button>
+        <button
+          className={tabCls(tab === "lifetime")}
+          onClick={() => switchTab("lifetime")}
+        >
+          Lifetime PnL
+        </button>
+        <button
+          className={tabCls(tab === "portfolio")}
+          onClick={() => switchTab("portfolio")}
+        >
+          Wallet Flow
         </button>
       </div>
-      {tab === "collection" ? <CollectionTab /> : <PortfolioTab />}
+      {tab === "collection" ? (
+        <CollectionTab onOpenCard={handleOpenCard} ethUsd={ethUsd} />
+      ) : tab === "card" ? (
+        <PnlCardTab
+          records={records}
+          initialResult={cardTarget}
+          ethUsd={ethUsd}
+          onReloadRecords={() => void loadRecords()}
+        />
+      ) : tab === "monthly" ? (
+        <MonthlyPnlTab
+          records={records}
+          ethUsd={ethUsd}
+          onOpenCard={handleOpenCard}
+          onDeleteRecord={(id) => void handleDeleteRecord(id)}
+        />
+      ) : tab === "lifetime" ? (
+        <LifetimePnlTab
+          records={records}
+          ethUsd={ethUsd}
+          onOpenCard={handleOpenCard}
+          onDeleteRecord={(id) => void handleDeleteRecord(id)}
+        />
+      ) : (
+        <PortfolioTab />
+      )}
     </div>
   );
 }

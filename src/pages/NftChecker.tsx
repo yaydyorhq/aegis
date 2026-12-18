@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ExternalLink, Search } from "lucide-react";
+import { ExternalLink, Search, Sparkles } from "lucide-react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { listen } from "@tauri-apps/api/event";
 import { ipc } from "../lib/ipc";
 import type { ChainRow, NftItem } from "../lib/types";
 import { EmptyState, PageHeader } from "../components/ui";
-import { shortAddress } from "../lib/utils";
+import { cn, shortAddress } from "../lib/utils";
+import { rarityTierInfo } from "./Gallery";
 import {
   filterWalletsByGroup,
   groupNameMap,
@@ -44,6 +45,16 @@ export function NftCheckerPage() {
     [wallets, walletGroupFilter],
   );
   const enabledChains = useMemo(() => chains.filter((c) => c.enabled), [chains]);
+
+  useEffect(() => {
+    if (formWallets.length === 0) {
+      if (walletId) setWalletId("");
+      return;
+    }
+    if (!formWallets.some((w) => String(w.id) === walletId)) {
+      setWalletId(String(formWallets[0].id));
+    }
+  }, [formWallets, walletId]);
 
   const loadChainsAndWallets = useCallback(async () => {
     try {
@@ -136,6 +147,33 @@ export function NftCheckerPage() {
     }
   }
 
+  async function onSyncOpenSea() {
+    if (!walletId || !chainId) return;
+    setScanning(true);
+    setErr(null);
+    setSummary(null);
+    setFromCache(false);
+    setProgress({ phase: "opensea", done: 0, total: 0 });
+    try {
+      const r = await ipc<{ scanned: number; items: NftItem[]; address: string }>(
+        "nft_sync_opensea",
+        {
+          walletId: Number(walletId),
+          address: null,
+          chainId: Number(chainId),
+          collectionSlug: null,
+        },
+      );
+      setItems(r.items);
+      setSummary(`Synced ${r.scanned} OpenSea NFT(s) (ERC-721 & ERC-1155 + Rarity)`);
+    } catch (e) {
+      setErr(String(e));
+    } finally {
+      setScanning(false);
+      setProgress(null);
+    }
+  }
+
   const progressLabel = progress
     ? progress.phase === "logs"
       ? progress.total > 0
@@ -155,16 +193,26 @@ export function NftCheckerPage() {
       <PageHeader
         suite="Operations"
         title="NFT Checker"
-        subtitle="Scan ERC-721 holdings via Transfer logs (window 0 = full history)"
+        subtitle="Scan ERC-721 logs or sync ERC-721 / ERC-1155 + OpenRarity directly from OpenSea"
         action={
-          <button
-            onClick={onScan}
-            disabled={scanning || !walletId || !chainId}
-            className="flex items-center gap-1.5 rounded-lg bg-fg px-3 py-2 text-[13px] font-semibold text-bg hover:opacity-90 disabled:opacity-40"
-          >
-            <Search className="h-4 w-4" />
-            {scanning ? "Scanning…" : "Scan holdings"}
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => void onSyncOpenSea()}
+              disabled={scanning || !walletId || !chainId}
+              className="flex items-center gap-1.5 rounded-lg border border-line bg-card px-3 py-2 text-[13px] font-medium text-fg hover:border-muted/40 disabled:opacity-40"
+            >
+              <Sparkles className="h-4 w-4 text-accent" />
+              {scanning ? "Syncing…" : "Sync OpenSea (721/1155 + Rarity)"}
+            </button>
+            <button
+              onClick={onScan}
+              disabled={scanning || !walletId || !chainId}
+              className="flex items-center gap-1.5 rounded-lg bg-fg px-3 py-2 text-[13px] font-semibold text-bg hover:opacity-90 disabled:opacity-40"
+            >
+              <Search className="h-4 w-4" />
+              {scanning ? "Scanning…" : "Scan RPC logs"}
+            </button>
+          </div>
         }
       />
 
@@ -261,25 +309,42 @@ export function NftCheckerPage() {
         </div>
       ) : (
         <div className="grid grid-cols-2 gap-3 md:grid-cols-4 lg:grid-cols-6">
-          {items.map((n, i) => (
-            <div
-              key={i}
-              className="group relative overflow-hidden rounded-xl border border-line bg-card"
-            >
-              <div className="aspect-square bg-line/40">
-                {n.image ? (
-                  <img
-                    src={n.image}
-                    alt={n.name || n.token_id}
-                    loading="lazy"
-                    className="h-full w-full object-cover"
-                  />
-                ) : (
-                  <div className="flex h-full items-center justify-center text-[11px] text-muted">
-                    no image
-                  </div>
-                )}
-              </div>
+          {items.map((n, i) => {
+            const rInfo = rarityTierInfo(n.rarity_rank, n.rarity_max);
+            return (
+              <div
+                key={i}
+                className="group relative overflow-hidden rounded-xl border border-line bg-card"
+              >
+                <div className="relative aspect-square bg-line/40">
+                  {n.image ? (
+                    <img
+                      src={n.image}
+                      alt={n.name || n.token_id}
+                      loading="lazy"
+                      className="h-full w-full object-cover"
+                    />
+                  ) : (
+                    <div className="flex h-full items-center justify-center text-[11px] text-muted">
+                      no image
+                    </div>
+                  )}
+                  {rInfo ? (
+                    <span
+                      className={cn(
+                        "absolute left-1.5 top-1.5 rounded-md border px-1.5 py-0.5 font-mono text-[9.5px] font-semibold backdrop-blur-sm",
+                        rInfo.className,
+                      )}
+                    >
+                      {rInfo.label}
+                    </span>
+                  ) : null}
+                  {n.standard === "erc1155" ? (
+                    <span className="absolute bottom-1.5 left-1.5 rounded-md bg-accent/90 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-white">
+                      ERC-1155 ×{n.quantity ?? 1}
+                    </span>
+                  ) : null}
+                </div>
               {n.opensea_url ? (
                 <button
                   onClick={() => void openUrl(n.opensea_url!)}
@@ -304,7 +369,8 @@ export function NftCheckerPage() {
                 ) : null}
               </div>
             </div>
-          ))}
+            );
+          })}
         </div>
       )}
     </div>
