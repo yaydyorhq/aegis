@@ -50,14 +50,15 @@ export function setNotifySoundEnabled(on: boolean): void {
 }
 
 /** Fire an OS notification — silently no-ops when disabled/unavailable. */
-export async function notifyOs(title: string, body: string): Promise<void> {
-  if (!notifyOsEnabled()) return;
+export async function notifyOs(title: string, body: string, active: () => boolean): Promise<void> {
+  if (!active() || !notifyOsEnabled()) return;
   try {
     let granted = await isPermissionGranted();
+    if (!active()) return;
     if (!granted) {
       granted = (await requestPermission()) === "granted";
     }
-    if (granted) {
+    if (granted && active() && document.hidden && notifyOsEnabled()) {
       sendNotification({ title, body });
     }
   } catch {
@@ -66,6 +67,12 @@ export async function notifyOs(title: string, body: string): Promise<void> {
 }
 
 let audioCtx: AudioContext | null = null;
+
+export function stopChime(): void {
+  const ctx = audioCtx;
+  audioCtx = null;
+  if (ctx) void ctx.close().catch(() => {});
+}
 
 /** Two-tone chime: rising pair on success, falling pair on failure. */
 export function playChime(ok: boolean): void {

@@ -119,7 +119,9 @@ export function MintingPage() {
   const [encoding, setEncoding] = useState(false);
   const [encodeErr, setEncodeErr] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
-  const [statusFilter, setStatusFilter] = useState<"all" | "draft" | "pending" | "done" | "failed">("all");
+  const [statusFilter, setStatusFilter] = useState<"all" | "draft" | "pending" | "done" | "failed" | "review">("all");
+  const [checkingId, setCheckingId] = useState<number | null>(null);
+  const [dismissTarget, setDismissTarget] = useState<MintTaskRow | null>(null);
   /** Cancel is destructive and irreversible — needs an explicit confirm. */
   const [cancelTarget, setCancelTarget] = useState<MintTaskRow | null>(null);
   const [cancelling, setCancelling] = useState(false);
@@ -376,6 +378,10 @@ export function MintingPage() {
 
   async function onEnqueue(e: FormEvent) {
     e.preventDefault();
+    if (tab === "opensea") {
+      if (!fetchingOpenSea) await onEnqueueOpenSeaStage();
+      return;
+    }
     if (enqueueing) return; // re-entrancy guard: Enter/double-click during submit
     setErr(null);
     setEnqueueing(true);
@@ -752,6 +758,36 @@ export function MintingPage() {
     }
   }
 
+  async function dismissPrivate() {
+    if (!dismissTarget?.tx_hash || checkingId !== null) return;
+    setCheckingId(dismissTarget.id);
+    try {
+      await ipc("mint_dismiss", { id: dismissTarget.id, hash: dismissTarget.tx_hash, confirmed: true });
+      setDismissTarget(null);
+      await refreshTasks();
+    } catch (e) {
+      pushToast("Could not mark dropped", "error", String(e).slice(0, 160));
+    } finally {
+      setCheckingId(null);
+    }
+  }
+
+  async function checkReceipt(id: number) {
+    if (checkingId !== null) return;
+    setCheckingId(id);
+    try {
+      const result = await ipc<MintTaskRow>("mint_recheck", { id });
+      if (result.status === "unconfirmed") {
+        pushToast("Receipt still unconfirmed", "warn", result.error || "Check again later.");
+      }
+      await refreshTasks();
+    } catch (e) {
+      pushToast("Receipt check failed", "error", String(e).slice(0, 160));
+    } finally {
+      setCheckingId(null);
+    }
+  }
+
   async function onRetry(id: number) {
     setErr(null);
     try {
@@ -887,11 +923,12 @@ export function MintingPage() {
   }
 
   const statusCounts = useMemo(() => {
-    const c = { all: tasks.length, draft: 0, pending: 0, done: 0, failed: 0 };
+    const c = { all: tasks.length, draft: 0, pending: 0, done: 0, failed: 0, review: 0 };
     for (const t of tasks) {
       if (t.status === "draft") c.draft++;
       else if (t.status === "confirmed" || t.status === "simulated") c.done++;
       else if (t.status === "failed" || t.status === "canceled" || t.status === "cancelled") c.failed++;
+      else if (t.status === "unconfirmed") c.review++;
       else c.pending++;
     }
     return c;
@@ -899,6 +936,7 @@ export function MintingPage() {
 
   const filteredTasks = useMemo(
     () => statusFilter === "all" ? tasks : tasks.filter((t) => {
+      if (statusFilter === "review") return t.status === "unconfirmed";
       if (statusFilter === "draft") return t.status === "draft";
       if (statusFilter === "pending") return t.status === "pending" || t.status === "signing" || t.status === "broadcasting";
       if (statusFilter === "done") return t.status === "confirmed" || t.status === "simulated";
@@ -1042,7 +1080,7 @@ export function MintingPage() {
               onChange={(e) => {
                 const cid = e.target.value;
                 const c = enabledChains.find((x) => String(x.chain_id) === cid);
-                setForm({ ...form, chainId: cid });
+                setForm({ ...form, chainId: cid, flashbots: cid === "1" && form.flashbots });
                 setCustomRpcUrls([]);
                 setAbiInfo(null);
                 if (c?.rpc_url) setSelectedRpcUrls([c.rpc_url]);
@@ -1528,11 +1566,12 @@ export function MintingPage() {
               <label className="flex cursor-pointer select-none items-center gap-1.5 rounded border border-line px-2 py-1 text-[12px] text-fg">
                 <input
                   type="checkbox"
+                  disabled={form.chainId !== "1"}
                   checked={form.flashbots}
                   onChange={(e) => setForm({ ...form, flashbots: e.target.checked })}
                   className="h-3.5 w-3.5 accent-[var(--accent,#6d5efc)]"
                 />
-                Flashbots
+                Flashbots Protect (Ethereum only)
               </label>
             </div>
             <MultiSelectDropdown
@@ -1594,7 +1633,7 @@ export function MintingPage() {
               </div>
               <div className="mt-2 grid grid-cols-3 gap-2">
                 <div><label className="mb-1 block text-[11px] text-muted">Nonce</label><input placeholder="auto" value={form.nonce} onChange={(e) => setForm({...form, nonce: e.target.value})} className="w-full rounded-lg border border-line bg-bg px-3 py-2 text-[13px] outline-none focus:border-accent" /></div>
-                <div><label className="mb-1 block text-[11px] text-muted">Timestamp</label><input type="datetime-local" value={form.timestamp} onChange={(e) => setForm({...form, timestamp: e.target.value})} className="w-full rounded-lg border border-line bg-bg px-3 py-2 text-[13px] outline-none focus:border-accent" /></div>
+                <div><label className="mb-1 block text-[11px] text-muted">Timestamp</label><input type="datetime-local" step="1" value={form.timestamp} onChange={(e) => setForm({...form, timestamp: e.target.value})} className="w-full rounded-lg border border-line bg-bg px-3 py-2 text-[13px] outline-none focus:border-accent" /></div>
                 <div><label className="mb-1 block text-[11px] text-muted">Delay (ms)</label><input placeholder="0" value={form.delayMs} onChange={(e) => setForm({...form, delayMs: e.target.value})} className="w-full rounded-lg border border-line bg-bg px-3 py-2 text-[13px] outline-none focus:border-accent" /></div>
               </div>
             </div>
@@ -1661,8 +1700,7 @@ export function MintingPage() {
               </button>
               {tab === "opensea" ? (
                 <button
-                  type="button"
-                  onClick={() => void onEnqueueOpenSeaStage()}
+                  type="submit"
                   disabled={
                     enqueueingOpenSea ||
                     fetchingOpenSea ||
@@ -1715,6 +1753,37 @@ export function MintingPage() {
 
       {err ? <div className="mb-3 text-[12px] text-danger">{err}</div> : null}
 
+      {statusCounts.review > 0 && (
+        <section className="mb-3 rounded-xl border border-warn/40 bg-warn/5 p-4 text-[13px]">
+          <h2 className="font-semibold text-warn">Unconfirmed transactions · Manual review required</h2>
+          <p className="mt-1 text-muted">
+            Automatic receipt checks ended. These transactions may still land. Verify each hash before sending again.
+          </p>
+          {tasks.filter((t) => t.status === "unconfirmed").map((t) => (
+            <div key={t.id} className="mt-3 flex flex-wrap items-center gap-3">
+              <span>#{t.id} · {chainNameById.get(t.chain_id) ?? t.chain_id}</span>
+              <code className="min-w-0 flex-1 select-text break-all text-[12px]">{t.tx_hash ?? "Hash unavailable"}</code>
+              <button
+                type="button"
+                className="rounded-lg border border-warn/50 px-3 py-1 text-warn disabled:opacity-50"
+                disabled={checkingId !== null}
+                onClick={() => void checkReceipt(t.id)}
+              >
+                {checkingId === t.id ? "Checking…" : "Check receipt"}
+              </button>
+              <button
+                type="button"
+                className="rounded-lg border border-danger/50 px-3 py-1 text-danger disabled:opacity-50"
+                disabled={checkingId !== null || !t.tx_hash}
+                onClick={() => setDismissTarget(t)}
+              >
+                Mark dropped
+              </button>
+            </div>
+          ))}
+        </section>
+      )}
+
       {/* ── Mint queue board ── */}
       <div className="overflow-hidden rounded-[14px] border border-line bg-card">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-2">
@@ -1722,7 +1791,7 @@ export function MintingPage() {
             Mint queue
           </span>
           <div className="flex flex-wrap items-center gap-1">
-            {(["all", "draft", "pending", "done", "failed"] as const).map((s) => (
+            {(["all", "draft", "pending", "done", "failed", "review"] as const).map((s) => (
               <button
                 key={s}
                 type="button"
@@ -1745,8 +1814,8 @@ export function MintingPage() {
           <div>Wallet</div>
           <div>Gas</div>
           <div>Value</div>
-          <div>Sched</div>
           <div>Mode</div>
+          <div>Sched</div>
           <div>Status</div>
           <div />
         </div>
@@ -1912,6 +1981,21 @@ export function MintingPage() {
       </div>
 
       <ConfirmDialog
+        open={dismissTarget !== null}
+        title={`Mark private mint #${dismissTarget?.id} dropped?`}
+        body={<>
+          <code className="block break-all">{dismissTarget?.tx_hash}</code>
+          This releases the reserved nonce and allows another mint. It cannot cancel the private transaction.
+          If it still lands, you could pay twice. Only proceed after verifying the builder dropped it.
+        </>}
+        confirmLabel="Release nonce and mark dropped"
+        cancelLabel="Keep protected"
+        danger
+        busy={checkingId !== null}
+        onConfirm={() => void dismissPrivate()}
+        onClose={() => setDismissTarget(null)}
+      />
+      <ConfirmDialog
         open={cancelTarget != null}
         title={cancelTarget ? `Cancel mint task #${cancelTarget.id}?` : ""}
         body="The queued task is deleted. This cannot be undone — tasks already broadcasting keep running."
@@ -1932,7 +2016,7 @@ function statusTone(status: string): { tone: StatusTone; pulse: boolean } {
     return { tone: "ok", pulse: false };
   if (status === "failed" || status === "canceled" || status === "cancelled")
     return { tone: "danger", pulse: false };
-  if (status === "draft") return { tone: "warn", pulse: false };
+  if (status === "draft" || status === "unconfirmed") return { tone: "warn", pulse: false };
   if (status === "signing" || status === "broadcasting")
     return { tone: "info", pulse: true };
   if (status === "pending") return { tone: "info", pulse: false };

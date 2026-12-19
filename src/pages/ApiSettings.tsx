@@ -105,7 +105,7 @@ const PROVIDERS: ProviderDef[] = [
     badge: "CU",
     group: "RPC Providers",
     description:
-      "Custom API or private node credentials with an optional Base URL.",
+      "Base URL required. Aegis only inserts {key} into RPC endpoints with the same scheme, host and port.",
     defaultBaseUrl: "",
   },
 ];
@@ -194,6 +194,10 @@ export function ApiSettingsPage() {
   async function onSave(e: FormEvent) {
     e.preventDefault();
     if (!key.trim()) return;
+    if (selectedProvider === "custom" && !baseUrl.trim()) {
+      setErr("Enter the Base URL for your custom RPC.");
+      return;
+    }
     setErr(null);
     setBusy(true);
     try {
@@ -482,11 +486,15 @@ export function ApiSettingsPage() {
                 />
                 <input
                   placeholder={
-                    activeDef.defaultBaseUrl
+                    selectedProvider === "custom"
+                      ? "Base URL (required)"
+                      : activeDef.defaultBaseUrl
                       ? `Base URL (${activeDef.defaultBaseUrl})`
                       : "Base URL (optional)"
                   }
                   value={baseUrl}
+                  required={selectedProvider === "custom"}
+                  aria-label="Base URL"
                   onChange={(e) => setBaseUrl(e.target.value)}
                   disabled={!unlocked}
                   className="rounded-lg border border-line bg-card px-3 py-2 font-mono text-[11.5px] text-fg outline-none focus:border-accent disabled:opacity-50 sm:col-span-4"
@@ -495,7 +503,7 @@ export function ApiSettingsPage() {
               <div className="flex justify-end">
                 <button
                   type="submit"
-                  disabled={!key.trim() || busy || !unlocked}
+                  disabled={!key.trim() || busy || !unlocked || (selectedProvider === "custom" && !baseUrl.trim())}
                   className="flex items-center gap-1.5 rounded-lg bg-accent px-4 py-2 text-[12.5px] font-semibold text-white hover:opacity-90 disabled:opacity-40"
                 >
                   <Plus className="h-4 w-4" />

@@ -506,6 +506,7 @@ export interface CollectionPnlResult {
 
 /** One point of the dashboard net-worth sparkline (a past Collection PnL scan). */
 export interface CollectionPnlPoint {
+  native_symbol: string;
   scanned_at: number;
   net_eth: string | null;
   roi_pct: number | null;
@@ -623,6 +624,7 @@ export interface PlannedInstantSale {
   protocol_address: string;
   offerer: string;
   conduit_key: string;
+  fulfiller_conduit_key: string;
   salt: string;
   currency: string;
   currency_symbol: string;

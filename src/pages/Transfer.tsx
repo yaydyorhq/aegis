@@ -1,3 +1,4 @@
+import { transferQuantity } from "../lib/saleTasks";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
@@ -501,10 +502,7 @@ export function TransferPage() {
                         value={amounts[n.id] ?? 1}
                         onClick={(e) => e.stopPropagation()}
                         onChange={(e) => {
-                          const v = Math.max(
-                            1,
-                            Math.min(n.quantity ?? 1, Number(e.target.value) || 1),
-                          );
+                          const v = transferQuantity(e.target.value, n.quantity ?? 1);
                           setAmounts((prev) => ({ ...prev, [n.id]: v }));
                         }}
                         className="w-14 rounded border border-line bg-bg px-1 py-0.5 text-right font-mono text-[10px] text-fg"

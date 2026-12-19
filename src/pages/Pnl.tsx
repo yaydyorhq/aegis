@@ -51,6 +51,31 @@ function fmtSignedEth(n: number): string {
   return `${sign}${abs >= 100 ? abs.toFixed(2) : abs >= 1 ? abs.toFixed(4) : abs.toFixed(5).replace(/0+$/, "").replace(/\.$/, "")}`;
 }
 
+function floorLabel(source: string | null, feeBps: number) {
+  if (source === "opensea") return `OpenSea · fee ${feeBps / 100}% applied`;
+  if (source === "seaport-sales") return `Cheapest Seaport sale in window · fee ${feeBps / 100}% applied`;
+  return source === "window-sales" ? "Cheapest in-window sale" : "Unavailable";
+}
+
+function nativeUnit(symbol?: string): string {
+  return symbol?.trim().toUpperCase() || "UNKNOWN";
+}
+
+function nativeQuote(symbol: string, ethUsd: number | null): number | null {
+  return nativeUnit(symbol) === "ETH" ? ethUsd : null;
+}
+
+function recordsForUnit(records: CollectionPnlRecordRow[], unit: string) {
+  return records.filter((row) => nativeUnit(row.result.native_symbol) === unit);
+}
+
+function toggleWallet(selected: Set<number> | null, all: number[], id: number, on: boolean) {
+  const next = new Set(selected ?? all);
+  if (on) next.add(id);
+  else next.delete(id);
+  return next;
+}
+
 function fmtUsd(ethVal: number, ethPriceUsd: number | null): string {
   if (ethPriceUsd == null || !Number.isFinite(ethPriceUsd) || ethPriceUsd <= 0) {
     return "—";
@@ -171,10 +196,7 @@ function CollectionTab({
   }, [loadWallets]);
 
   function toggleOne(id: number, on: boolean) {
-    const base = selected ?? new Set(filtered.map((w) => w.id));
-    if (on) base.add(id);
-    else base.delete(id);
-    setSelected(base);
+    setSelected((prev) => toggleWallet(prev, filtered.map((w) => w.id), id, on));
   }
 
   function toggleAll(on: boolean) {
@@ -447,11 +469,7 @@ function CollectionTab({
                 </span>
               </div>
               <div className="mt-0.5 text-[11px] text-muted">
-                {result.floor_source === "opensea"
-                  ? `OpenSea · fee ${result.fee_bps / 100}% applied`
-                  : result.floor_source === "window-sales"
-                    ? "cheapest in-window sale"
-                    : "unavailable"}
+                {floorLabel(result.floor_source, result.fee_bps)}
               </div>
             </div>
             <div className="rounded-[14px] border border-line bg-card p-4">
@@ -468,7 +486,7 @@ function CollectionTab({
                 </span>
               </div>
               <div className="mt-0.5 text-[11px] text-muted">
-                {t?.net_eth != null && ethUsd
+                {t?.net_eth != null && nativeQuote(result.native_symbol, ethUsd)
                   ? `${fmtUsd(parseEthNum(t.net_eth), ethUsd)} · `
                   : ""}
                 realized + unrealized − gas
@@ -552,7 +570,7 @@ function CollectionTab({
           ) : null}
           <div className="rounded-[14px] border border-line bg-card p-3 text-[12px] text-muted">
             Pricing from Seaport <code>OrderFulfilled</code> logs + tx
-            value/gas (native ETH only, no explorer). Realized = proceeds −
+            value/gas (native currency only, no explorer). Realized = proceeds −
             basis; unrealized = floor × in-window holdings − basis. Holdings
             that predate the window have no tracked basis and are excluded from
             unrealized (flagged per wallet). Blocks{" "}
@@ -1129,7 +1147,7 @@ function fieldsFromResult(res: CollectionPnlResult): CardFields {
   return {
     collectionName: shortAddress(res.contract, 6),
     subtitle: `${t.wallets} wallet${t.wallets === 1 ? "" : "s"} · ${shortAddress(res.contract, 4)}`,
-    nativeSymbol: res.native_symbol || "ETH",
+    nativeSymbol: nativeUnit(res.native_symbol),
     netEth: net,
     realizedEth: realized,
     unrealizedEth: unrealized,
@@ -1164,7 +1182,7 @@ function drawRoundedRect(
 function PnlCardTab({
   records,
   initialResult,
-  ethUsd,
+  ethUsd: ethPrice,
   onReloadRecords,
 }: {
   records: CollectionPnlRecordRow[];
@@ -1192,6 +1210,8 @@ function PnlCardTab({
       sold: 6,
     };
   });
+
+  const ethUsd = nativeQuote(fields.nativeSymbol, ethPrice);
 
   // Custom background state
   const [bgDataUrl, setBgDataUrl] = useState<string | null>(() =>
@@ -1618,7 +1638,7 @@ function PnlCardTab({
               {records.map((r) => (
                 <option key={r.id} value={String(r.id)}>
                   {shortAddress(r.contract, 6)} · Net{" "}
-                  {r.result.totals.net_eth ? formatEth(r.result.totals.net_eth) : "0"} ·{" "}
+                  {r.result.totals.net_eth ? formatEth(r.result.totals.net_eth) : "0"} {nativeUnit(r.result.native_symbol)} ·{" "}
                   {new Date(r.scanned_at).toLocaleDateString()}
                 </option>
               ))}
@@ -1919,12 +1939,14 @@ function ymdKey(ms: number): string {
 }
 
 function MonthlyPnlTab({
+  unit,
   records,
   ethUsd,
   onOpenCard,
   onDeleteRecord,
 }: {
   records: CollectionPnlRecordRow[];
+  unit: string;
   ethUsd: number | null;
   onOpenCard: (res: CollectionPnlResult) => void;
   onDeleteRecord: (id: number) => void;
@@ -2073,7 +2095,7 @@ function MonthlyPnlTab({
               summary.net >= 0 ? "text-ok" : "text-danger"
             }`}
           >
-            {fmtSignedEth(summary.net)} ETH
+            {fmtSignedEth(summary.net)} {unit}
           </div>
           <div className="mt-0.5 text-[11px] text-muted">
             {fmtUsd(summary.net, ethUsd)} · {latestPerCollectionInMonth.length} collections
@@ -2086,7 +2108,7 @@ function MonthlyPnlTab({
               summary.realized >= 0 ? "text-ok" : "text-danger"
             }`}
           >
-            {fmtSignedEth(summary.realized)} ETH
+            {fmtSignedEth(summary.realized)} {unit}
           </div>
           <div className="mt-0.5 text-[11px] text-muted">
             {fmtUsd(summary.realized, ethUsd)}
@@ -2099,7 +2121,7 @@ function MonthlyPnlTab({
               summary.unrealized >= 0 ? "text-ok" : "text-danger"
             }`}
           >
-            {fmtSignedEth(summary.unrealized)} ETH
+            {fmtSignedEth(summary.unrealized)} {unit}
           </div>
           <div className="mt-0.5 text-[11px] text-muted">
             {fmtUsd(summary.unrealized, ethUsd)}
@@ -2274,12 +2296,14 @@ function MonthlyPnlTab({
 // ───────────────────────── Lifetime PnL tab ─────────────────────────
 
 function LifetimePnlTab({
+  unit,
   records,
   ethUsd,
   onOpenCard,
   onDeleteRecord,
 }: {
   records: CollectionPnlRecordRow[];
+  unit: string;
   ethUsd: number | null;
   onOpenCard: (res: CollectionPnlResult) => void;
   onDeleteRecord: (id: number) => void;
@@ -2333,7 +2357,7 @@ function LifetimePnlTab({
               totals.net >= 0 ? "text-ok" : "text-danger"
             }`}
           >
-            {fmtSignedEth(totals.net)} ETH
+            {fmtSignedEth(totals.net)} {unit}
           </div>
           <div className="mt-0.5 text-[11px] text-muted">
             {fmtUsd(totals.net, ethUsd)} across {latestPerCollection.length} collections
@@ -2346,7 +2370,7 @@ function LifetimePnlTab({
               totals.realized >= 0 ? "text-ok" : "text-danger"
             }`}
           >
-            {fmtSignedEth(totals.realized)} ETH
+            {fmtSignedEth(totals.realized)} {unit}
           </div>
           <div className="mt-0.5 text-[11px] text-muted">
             {fmtUsd(totals.realized, ethUsd)} · {totals.sold} NFTs sold
@@ -2359,7 +2383,7 @@ function LifetimePnlTab({
               totals.unrealized >= 0 ? "text-ok" : "text-danger"
             }`}
           >
-            {fmtSignedEth(totals.unrealized)} ETH
+            {fmtSignedEth(totals.unrealized)} {unit}
           </div>
           <div className="mt-0.5 text-[11px] text-muted">
             {fmtUsd(totals.unrealized, ethUsd)} · {totals.held} NFTs held
@@ -2368,7 +2392,7 @@ function LifetimePnlTab({
         <div className="rounded-[14px] border border-line bg-card p-4">
           <div className="text-[12px] text-muted">Total Capital Deployed</div>
           <div className="mt-1 font-mono text-[20px] font-semibold">
-            {totals.invested.toFixed(4)} ETH
+            {totals.invested.toFixed(4)} {unit}
           </div>
           <div className="mt-0.5 text-[11px] text-muted">
             {fmtUsd(totals.invested, ethUsd)} (Spent + Gas)
@@ -2526,7 +2550,8 @@ export function PnlPage() {
   const loadRecords = useCallback(async () => {
     try {
       const rows = await ipc<CollectionPnlRecordRow[]>("collection_pnl_records", {
-        limit: 250,
+        limit: 1000,
+        includeLatest: true,
       });
       setRecords(rows);
     } catch {
@@ -2580,6 +2605,13 @@ export function PnlPage() {
     }`;
 
   const ethUsd = quote?.price ?? null;
+  const [preferredUnit, setPreferredUnit] = useState("ETH");
+  const units = useMemo(
+    () => [...new Set(records.map((row) => nativeUnit(row.result.native_symbol)))].sort(),
+    [records],
+  );
+  const unit = units.includes(preferredUnit) ? preferredUnit : units[0] ?? "ETH";
+  const unitRecords = useMemo(() => recordsForUnit(records, unit), [records, unit]);
 
   return (
     <div className="p-6">
@@ -2635,6 +2667,19 @@ export function PnlPage() {
           Wallet Flow
         </button>
       </div>
+      {(tab === "monthly" || tab === "lifetime") && units.length > 0 && (
+        <label className="mb-4 flex items-center gap-3 text-[13px] text-muted">
+          Native currency
+          <select
+            className="rounded-lg border border-line bg-card px-3 py-1.5 text-fg"
+            value={unit}
+            onChange={(e) => setPreferredUnit(e.target.value)}
+          >
+            {units.map((symbol) => <option key={symbol}>{symbol}</option>)}
+          </select>
+          {units.length > 1 && "Totals and rankings show only the selected currency."}
+        </label>
+      )}
       {tab === "collection" ? (
         <CollectionTab onOpenCard={handleOpenCard} ethUsd={ethUsd} />
       ) : tab === "card" ? (
@@ -2646,15 +2691,17 @@ export function PnlPage() {
         />
       ) : tab === "monthly" ? (
         <MonthlyPnlTab
-          records={records}
-          ethUsd={ethUsd}
+          unit={unit}
+          records={unitRecords}
+          ethUsd={nativeQuote(unit, ethUsd)}
           onOpenCard={handleOpenCard}
           onDeleteRecord={(id) => void handleDeleteRecord(id)}
         />
       ) : tab === "lifetime" ? (
         <LifetimePnlTab
-          records={records}
-          ethUsd={ethUsd}
+          unit={unit}
+          records={unitRecords}
+          ethUsd={nativeQuote(unit, ethUsd)}
           onOpenCard={handleOpenCard}
           onDeleteRecord={(id) => void handleDeleteRecord(id)}
         />

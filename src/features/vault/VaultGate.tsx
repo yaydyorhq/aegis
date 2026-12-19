@@ -43,7 +43,7 @@ function Brand() {
   );
 }
 
-export function VaultGate() {
+export function VaultGate({ autoLocked }: { autoLocked: boolean }) {
   const { status, refresh, unlock, loading, error } = useVaultStore();
   const [pass, setPass] = useState("");
   const [pass2, setPass2] = useState("");
@@ -155,6 +155,11 @@ export function VaultGate() {
           </div>
 
           <div className="space-y-3.5 px-5 py-5">
+            {autoLocked && !isNew && (
+              <p role="status" className="text-[12px] font-medium text-warn">
+                Vault auto-locked due to inactivity.
+              </p>
+            )}
             <p className="text-[12px] leading-relaxed text-muted">
               {isNew
                 ? "Encrypts all wallets on this device. This passphrase is the only way in."

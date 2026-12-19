@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { requestQuote, reserveWei, validFixedAmount } from "../lib/swapQuote";
+import { formatUnits } from "../lib/units";
+import { useCallback, useEffect, useLayoutEffect, useRef, useMemo, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   ArrowDownUp,
@@ -109,16 +111,16 @@ export function SwapPage() {
   const tokenIn = useMemo(
     () =>
       assets.find(
-        (a) => a.address.toLowerCase() === tokenInAddr.toLowerCase(),
+        (a) => a.chain_id === chainId && a.address.toLowerCase() === tokenInAddr.toLowerCase(),
       ) ?? null,
-    [assets, tokenInAddr],
+    [assets, tokenInAddr, chainId],
   );
   const tokenOut = useMemo(
     () =>
       destAssets.find(
-        (a) => a.address.toLowerCase() === tokenOutAddr.toLowerCase(),
+        (a) => a.chain_id === destinationChainId && a.address.toLowerCase() === tokenOutAddr.toLowerCase(),
       ) ?? null,
-    [destAssets, tokenOutAddr],
+    [destAssets, tokenOutAddr, destinationChainId],
   );
 
   const loadInitial = useCallback(async () => {
@@ -194,8 +196,25 @@ export function SwapPage() {
     };
   }, [destinationChainId]);
 
+  const balanceRevision = useRef(0);
+  const quoteRevision = useRef(0);
+  useLayoutEffect(() => {
+    balanceRevision.current++;
+    setBalances(new Map());
+    setLoadingBalances(false);
+  }, [chainId, tokenIn, wallets]);
+
+  useLayoutEffect(() => {
+    quoteRevision.current++;
+    setQuoting(false);
+    setQuote(null);
+    setConfirmExecute(false);
+  }, [chainId, destinationChainId, tokenIn, tokenOut, selectedWallets,
+    amountMode, amount, gasReserveEth, slippageBps, walletGroupFilter]);
+
   const refreshBalances = useCallback(async () => {
     if (!tokenIn || wallets.length === 0) return;
+    const revision = ++balanceRevision.current;
     setLoadingBalances(true);
     try {
       const rows = await ipc<WalletTokenBalance[]>("swap_balances", {
@@ -206,11 +225,11 @@ export function SwapPage() {
       });
       const m = new Map<number, WalletTokenBalance>();
       for (const r of rows) m.set(r.wallet_id, r);
-      setBalances(m);
+      if (revision === balanceRevision.current) setBalances(m);
     } catch {
       // ignore transient RPC errors on balance poll
     } finally {
-      setLoadingBalances(false);
+      if (revision === balanceRevision.current) setLoadingBalances(false);
     }
   }, [chainId, tokenIn, wallets]);
 
@@ -309,7 +328,19 @@ export function SwapPage() {
     setSelectedWallets(new Set(formWallets.map((w) => w.id)));
   }
 
+  const nativeMax = amountMode === "max" && !!tokenIn?.is_native;
+  const reserve = reserveWei(nativeMax, gasReserveEth);
+  const inputError = reserve === null
+    ? "Check the native gas reserve."
+    : amountMode === "fixed" && tokenIn && !validFixedAmount(amount, tokenIn.decimals)
+      ? `Enter a positive amount with at most ${tokenIn.decimals} decimal places.`
+      : null;
+
   async function previewQuote() {
+    if (!tokenIn || !tokenOut || inputError || reserve === null) {
+      setErr(inputError ?? "Choose both tokens.");
+      return;
+    }
     let quoteWid = [...selectedWallets][0] ?? formWallets[0]?.id;
     if (!quoteWid) {
       setErr("Create or unlock a wallet first.");
@@ -319,33 +350,25 @@ export function SwapPage() {
     if (amountMode === "max") {
       const ids =
         selectedWallets.size > 0 ? [...selectedWallets] : [quoteWid];
-      const reserve = tokenIn?.is_native ? Math.max(0, Number(gasReserveEth) || 0) : 0;
-      let matched: { id: number; spendable: number } | null = null;
+      quoteAmt = "";
       for (const id of ids) {
         const b = balances.get(id);
         if (!b) continue;
-        const spendable = Number(b.balance_display) - reserve;
-        if (Number.isFinite(spendable) && spendable > 0) {
-          matched = { id, spendable };
+        const spendable = BigInt(b.balance_wei) - reserve;
+        if (spendable > 0n) {
+          quoteWid = id;
+          quoteAmt = formatUnits(spendable.toString(), tokenIn.decimals);
           break;
         }
       }
-      if (matched) {
-        quoteWid = matched.id;
-        const dec = Math.min(tokenIn?.decimals ?? 18, 12);
-        quoteAmt = matched.spendable.toFixed(dec).replace(/\.?0+$/, "");
-      } else {
-        quoteAmt = "0.01";
+      if (!quoteAmt) {
+        setErr("No spendable balance found. Refresh balances and check the reserve.");
+        return;
       }
     }
-    if (!quoteAmt || Number(quoteAmt) <= 0) {
-      setErr("Enter an amount greater than zero.");
-      return;
-    }
-    setQuoting(true);
-    setErr(null);
-    try {
-      const q = await ipc<SwapQuoteResult>("swap_quote", {
+    await requestQuote(
+      quoteRevision,
+      () => ipc<SwapQuoteResult>("swap_quote", {
         walletId: quoteWid,
         originChainId: chainId,
         destinationChainId,
@@ -353,17 +376,19 @@ export function SwapPage() {
         tokenOutAddress: tokenOutAddr,
         amount: quoteAmt,
         slippageBps,
-      });
-      setQuote(q);
-    } catch (e) {
-      setQuote(null);
-      setErr(String(e));
-    } finally {
-      setQuoting(false);
-    }
+      }),
+      setQuote,
+      setErr,
+      setQuoting,
+    );
   }
 
   async function executeBatch() {
+    if (!tokenIn || !tokenOut || inputError) {
+      setConfirmExecute(false);
+      setErr(inputError ?? "Choose both tokens.");
+      return;
+    }
     if (selectedWallets.size === 0) {
       setErr("Select at least one wallet.");
       return;
@@ -382,11 +407,12 @@ export function SwapPage() {
         amountMode,
         amount: amount.trim() || "0",
         slippageBps,
-        gasReserveEth: gasReserveEth.trim() || "0.0003",
+        gasReserveEth: nativeMax ? gasReserveEth.trim() || "0.0003" : null,
         rpcEndpoints: null,
       });
       setRunResults(res.results);
-      setTasks(await ipc<MintTaskRow[]>("swap_list"));
+      // A status refresh failure must not imply the enqueue failed.
+      void ipc<MintTaskRow[]>("swap_list").then(setTasks).catch(() => {});
       void refreshBalances();
       if (res.failed_wallets === 0) {
         pushToast(`Queued swaps for ${res.queued_wallets} wallet(s).`, "ok");
@@ -662,6 +688,7 @@ export function SwapPage() {
                 Native gas reserve to keep (ETH)
               </span>
               <input
+                disabled={!nativeMax}
                 value={gasReserveEth}
                 onChange={(e) => setGasReserveEth(e.target.value)}
                 placeholder="0.0003"
@@ -675,7 +702,7 @@ export function SwapPage() {
             <button
               type="button"
               onClick={() => void previewQuote()}
-              disabled={quoting}
+              disabled={quoting || !tokenIn || !tokenOut}
               className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg border border-line bg-bg px-3 py-2 text-[13px] font-medium text-fg hover:border-muted/40 disabled:opacity-50"
             >
               {quoting ? (
@@ -685,8 +712,8 @@ export function SwapPage() {
             </button>
             <button
               type="button"
-              onClick={() => setConfirmExecute(true)}
-              disabled={executing || selectedWallets.size === 0}
+              onClick={() => inputError ? setErr(inputError) : setConfirmExecute(true)}
+              disabled={executing || !tokenIn || !tokenOut || selectedWallets.size === 0}
               className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg bg-accent px-3 py-2 text-[13px] font-medium text-white hover:opacity-90 disabled:opacity-50"
             >
               {executing ? (
@@ -759,6 +786,7 @@ export function SwapPage() {
                 value={walletGroupFilter}
                 onChange={(e) => {
                   const v = e.target.value;
+                  setSelectedWallets(new Set());
                   setWalletGroupFilter(
                     v === "all" || v === "ungrouped" ? v : Number(v),
                   );

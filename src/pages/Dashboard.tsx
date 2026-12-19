@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeftRight, ChartNoAxesCombined, Clock, Flame, FolderOpen, Images, KeyRound, Network, RefreshCw, Send, ShieldCheck, Tag, TrendingDown, TrendingUp, Wallet, Zap } from "lucide-react";
 import { ipc } from "../lib/ipc";
 import type { ActivityRow, CollectionPnlPoint, ModuleStatusItem, NetworkOverview, PortfolioLive, StatsOverview } from "../lib/types";
@@ -137,6 +137,37 @@ function Sparkline({ points, className }: { points: number[]; className?: string
   );
 }
 
+// Each poller has a separate lifetime. Discard replies from an earlier mount
+// or from before live updates were switched off.
+function createPoll(run: (current: () => boolean) => Promise<void>) {
+  let active = true;
+  let busy = false;
+  const current = () => active;
+  return {
+    stop() { active = false; },
+    async tick() {
+      if (!active || busy || document.hidden) return;
+      busy = true;
+      try {
+        await run(current);
+      } finally {
+        busy = false;
+      }
+    },
+  };
+}
+
+function sparkValues(history: CollectionPnlPoint[], symbol?: string) {
+  return history
+    .filter((point) => symbol && point.native_symbol === symbol && point.net_eth != null)
+    .map((point) => Number(point.net_eth))
+    .filter(Number.isFinite);
+}
+
+function gasLabel(gwei: number) {
+  return `${gwei.toFixed(gwei < 1 ? 4 : 2)} gwei`;
+}
+
 export function DashboardPage({ onQuickTask }: { onQuickTask?: () => void }) {
   const name = useAppStore((s) => s.profileName);
   const unlocked = useVaultStore((s) => s.status?.unlocked ?? false);
@@ -157,84 +188,78 @@ export function DashboardPage({ onQuickTask }: { onQuickTask?: () => void }) {
   /** Gas + endpoint health across enabled chains (~60s poll). */
   const [network, setNetwork] = useState<NetworkOverview | null>(null);
 
-  const fetchLive = useCallback(async () => {
-    try {
-      setLive(await ipc<PortfolioLive>("portfolio_live"));
-    } catch {
-      /* keep the last snapshot on the board; its age shows in the footer */
-    }
-  }, []);
-
   useEffect(() => {
     if (!liveOn) return;
-    let stopped = false;
-    const tick = () => {
-      if (!stopped && !document.hidden) void fetchLive();
-    };
-    void tick();
-    const t = setInterval(tick, 20_000);
-    // Hidden window → skip ticks; on return, refresh immediately.
-    const onVisible = () => {
-      if (!document.hidden) tick();
-    };
-    document.addEventListener("visibilitychange", onVisible);
-    return () => {
-      stopped = true;
-      clearInterval(t);
-      document.removeEventListener("visibilitychange", onVisible);
-    };
-  }, [liveOn, fetchLive]);
-
-  // Network poll (gas + endpoint health) — 10s so fee decisions see spikes;
-  // each tick is one eth_gasPrice per chain, trivially cheap.
-  const [networkBusy, setNetworkBusy] = useState(false);
-  const refreshNetwork = useCallback(() => {
-    if (document.hidden) return;
-    setNetworkBusy(true);
-    void ipc<NetworkOverview>("network_overview")
-      .then((n) => setNetwork(n))
-      .catch(() => {
+    const poll = createPoll(async (current) => {
+      try {
+        const snapshot = await ipc<PortfolioLive>("portfolio_live");
+        if (current()) setLive(snapshot);
+      } catch {
         /* keep the last snapshot */
-      })
-      .finally(() => setNetworkBusy(false));
-  }, []);
-  useEffect(() => {
-    void refreshNetwork();
-    const t = setInterval(refreshNetwork, 10_000);
-    const onVisible = () => {
-      if (!document.hidden) refreshNetwork();
-    };
-    document.addEventListener("visibilitychange", onVisible);
+      }
+    });
+    void poll.tick();
+    const timer = setInterval(poll.tick, 20_000);
+    document.addEventListener("visibilitychange", poll.tick);
     return () => {
-      clearInterval(t);
-      document.removeEventListener("visibilitychange", onVisible);
+      poll.stop();
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", poll.tick);
     };
-  }, [refreshNetwork]);
+  }, [liveOn]);
 
-  const load = useCallback(async () => {
-    try {
-      const [s, m, a, h] = await Promise.all([
+  const [networkBusy, setNetworkBusy] = useState(false);
+  const refreshNetwork = useRef<() => void>(() => {});
+  useEffect(() => {
+    const poll = createPoll(async (current) => {
+      setNetworkBusy(true);
+      try {
+        const snapshot = await ipc<NetworkOverview>("network_overview");
+        if (current()) setNetwork(snapshot);
+      } catch {
+        /* keep the last snapshot */
+      } finally {
+        if (current()) setNetworkBusy(false);
+      }
+    });
+    refreshNetwork.current = poll.tick;
+    void poll.tick();
+    const timer = setInterval(poll.tick, 10_000);
+    document.addEventListener("visibilitychange", poll.tick);
+    return () => {
+      poll.stop();
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", poll.tick);
+    };
+  }, []);
+
+  useEffect(() => {
+    const poll = createPoll(async (current) => {
+      const results = await Promise.allSettled([
         ipc<StatsOverview>("stats_overview"),
         ipc<ModuleStatusItem[]>("module_status"),
         ipc<ActivityRow[]>("activity_list", { limit: 8 }),
         ipc<CollectionPnlPoint[]>("collection_pnl_history", { limit: 30 }),
       ]);
-      setStats(s);
-      setModules(m);
-      setRecent(a);
-      setPnlHistory(h);
-      setLoadErr(null);
-      void loadWallets();
-    } catch (e) {
-      setLoadErr(String(e));
-    }
+      if (!current()) return;
+      const [stats, modules, recent, history] = results;
+      if (stats.status === "fulfilled") setStats(stats.value);
+      if (modules.status === "fulfilled") setModules(modules.value);
+      if (recent.status === "fulfilled") setRecent(recent.value);
+      if (history.status === "fulfilled") setPnlHistory(history.value);
+      const error = results.find((r) => r.status === "rejected");
+      setLoadErr(error ? String(error.reason) : null);
+      await loadWallets();
+    });
+    void poll.tick();
+    const timer = setInterval(poll.tick, 5000);
+    document.addEventListener("visibilitychange", poll.tick);
+    return () => {
+      poll.stop();
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", poll.tick);
+    };
   }, [loadWallets]);
-
-  useEffect(() => {
-    void load();
-    const t = setInterval(() => void load(), 5000);
-    return () => clearInterval(t);
-  }, [load]);
 
   const g = useMemo(() => greeting(), []);
 
@@ -260,11 +285,8 @@ export function DashboardPage({ onQuickTask }: { onQuickTask?: () => void }) {
   const flowCls = flow == null ? "text-muted" : Number(flow) < 0 ? "text-danger" : "text-ok";
   const hasData = !!(col || (pf && pf.pairs > 0));
   const spark = useMemo(
-    () =>
-      pnlHistory
-        .map((p) => (p.net_eth != null ? Number(p.net_eth) : Number.NaN))
-        .filter((x) => Number.isFinite(x)),
-    [pnlHistory],
+    () => sparkValues(pnlHistory, col?.native_symbol),
+    [pnlHistory, col?.native_symbol],
   );
   const selectedLiveChain =
     live?.chains.find((c) => c.chain_id === liveChainId) ?? live?.chains[0] ?? null;
@@ -512,7 +534,7 @@ export function DashboardPage({ onQuickTask }: { onQuickTask?: () => void }) {
                     {pf && pf.pairs > 0 ? (
                       <div className="flex items-center justify-between px-4 py-2.5 text-[12px]">
                         <span className="text-muted">
-                          Portfolio net flow ·{" "}
+                          ETH net flow ·{" "}
                           <span className="font-mono tabular-nums">
                             {pf.wallets} WALLET(S) · {pf.pairs} SCAN(S)
                           </span>
@@ -525,7 +547,7 @@ export function DashboardPage({ onQuickTask }: { onQuickTask?: () => void }) {
                   </>
                 ) : pf ? (
                   <div className="grid grid-cols-2 gap-px bg-line md:grid-cols-4">
-                    <TermStat label="Net flow" value={flowStr != null ? `${flowStr} ETH` : "N/A"} />
+                    <TermStat label="ETH net flow" value={flowStr != null ? `${flowStr} ETH` : "N/A"} />
                     <TermStat label="Scans" value={String(pf.pairs)} />
                     <TermStat label="Wallets" value={String(pf.wallets)} />
                     <TermStat label="Last" value={pf.latest_at ? agoLabel(pf.latest_at) : "—"} />
@@ -696,7 +718,7 @@ export function DashboardPage({ onQuickTask }: { onQuickTask?: () => void }) {
           right={
             <div className="flex items-center gap-2">
               <button
-                onClick={refreshNetwork}
+                onClick={() => refreshNetwork.current()}
                 title="Refresh gas & endpoints"
                 className="rounded p-0.5 text-muted hover:text-fg"
               >
@@ -727,7 +749,7 @@ export function DashboardPage({ onQuickTask }: { onQuickTask?: () => void }) {
                   <div className="min-w-0 truncate">{c.chain_name}</div>
                   <div className="text-right font-mono tabular-nums">
                     {c.gas_gwei != null
-                      ? `${c.gas_gwei < 1 ? c.gas_gwei.toFixed(4) : c.gas_gwei.toFixed(2)} ${c.symbol}`
+                      ? gasLabel(c.gas_gwei)
                       : "—"}
                   </div>
                   <div

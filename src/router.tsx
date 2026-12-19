@@ -1,20 +1,6 @@
 import { createBrowserRouter, Navigate } from "react-router-dom";
 import { AppShell, useShell } from "./components/layout/AppShell";
 import { DashboardPage } from "./pages/Dashboard";
-import { ActivityPage } from "./pages/Activity";
-import { WalletsPage } from "./pages/Wallets";
-import { MintingPage } from "./pages/Minting";
-import { EligibleCheckPage } from "./pages/EligibleCheck";
-import { NftCheckerPage } from "./pages/NftChecker";
-import { GalleryPage } from "./pages/Gallery";
-import { TransferPage } from "./pages/Transfer";
-import { BulkSellPage } from "./pages/BulkSell";
-import { InstantSellPage } from "./pages/InstantSell";
-import { SwapPage } from "./pages/Swap";
-import { PnlPage } from "./pages/Pnl";
-import { ChainsRpcPage } from "./pages/ChainsRpc";
-import { ApiSettingsPage } from "./pages/ApiSettings";
-import { SettingsPage } from "./pages/Settings";
 import { useAppStore } from "./store/app";
 
 function Shell() {
@@ -32,20 +18,20 @@ export const router = createBrowserRouter([
     element: <Shell />,
     children: [
       { path: "/", element: <DashboardRoute /> },
-      { path: "/activity", element: <ActivityPage /> },
-      { path: "/wallets", element: <WalletsPage /> },
-      { path: "/minting", element: <MintingPage /> },
-      { path: "/eligible", element: <EligibleCheckPage /> },
-      { path: "/nft-checker", element: <NftCheckerPage /> },
-      { path: "/gallery", element: <GalleryPage /> },
-      { path: "/transfer", element: <TransferPage /> },
-      { path: "/bulk-sell", element: <BulkSellPage /> },
-      { path: "/instant-sell", element: <InstantSellPage /> },
-      { path: "/swap", element: <SwapPage /> },
-      { path: "/pnl", element: <PnlPage /> },
-      { path: "/chains", element: <ChainsRpcPage /> },
-      { path: "/api-settings", element: <ApiSettingsPage /> },
-      { path: "/settings", element: <SettingsPage /> },
+      { path: "/activity", lazy: async () => ({ Component: (await import("./pages/Activity")).ActivityPage }) },
+      { path: "/wallets", lazy: async () => ({ Component: (await import("./pages/Wallets")).WalletsPage }) },
+      { path: "/minting", lazy: async () => ({ Component: (await import("./pages/Minting")).MintingPage }) },
+      { path: "/eligible", lazy: async () => ({ Component: (await import("./pages/EligibleCheck")).EligibleCheckPage }) },
+      { path: "/nft-checker", lazy: async () => ({ Component: (await import("./pages/NftChecker")).NftCheckerPage }) },
+      { path: "/gallery", lazy: async () => ({ Component: (await import("./pages/Gallery")).GalleryPage }) },
+      { path: "/transfer", lazy: async () => ({ Component: (await import("./pages/Transfer")).TransferPage }) },
+      { path: "/bulk-sell", lazy: async () => ({ Component: (await import("./pages/BulkSell")).BulkSellPage }) },
+      { path: "/instant-sell", lazy: async () => ({ Component: (await import("./pages/InstantSell")).InstantSellPage }) },
+      { path: "/swap", lazy: async () => ({ Component: (await import("./pages/Swap")).SwapPage }) },
+      { path: "/pnl", lazy: async () => ({ Component: (await import("./pages/Pnl")).PnlPage }) },
+      { path: "/chains", lazy: async () => ({ Component: (await import("./pages/ChainsRpc")).ChainsRpcPage }) },
+      { path: "/api-settings", lazy: async () => ({ Component: (await import("./pages/ApiSettings")).ApiSettingsPage }) },
+      { path: "/settings", lazy: async () => ({ Component: (await import("./pages/Settings")).SettingsPage }) },
       { path: "*", element: <Navigate to="/" replace /> },
     ],
   },

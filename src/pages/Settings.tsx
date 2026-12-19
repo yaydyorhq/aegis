@@ -523,7 +523,7 @@ export function SettingsPage() {
             <div className="font-medium text-fg">
               Aegis {appVersion} · Velox Edition · Tauri 2 + React 19 + SQLite
             </div>
-            <div>Local database: AppData\Roaming\com.aegis.suite\aegis.db (WAL mode enabled)</div>
+            <div>Local database in AppData\Roaming\com.lenovo-log.aegis\aegis.db (WAL mode enabled)</div>
             <div>
               All RPC, Seaport, Relay Swap, NFT sync, and eligibility calls run directly from this machine.
             </div>

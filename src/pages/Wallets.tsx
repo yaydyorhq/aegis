@@ -251,6 +251,7 @@ export function WalletsPage() {
       setPending(null);
       await load();
     } catch (e) {
+      setPending(null);
       setErr(String(e));
     } finally {
       setPendingBusy(false);
@@ -269,6 +270,7 @@ export function WalletsPage() {
         `Wallet #${id} — paste it somewhere safe now; it is on your clipboard`,
       );
     } catch (e) {
+      setPending(null);
       setErr(String(e));
     } finally {
       setPendingBusy(false);
@@ -342,6 +344,7 @@ export function WalletsPage() {
       setPending(null);
       await load();
     } catch (e) {
+      setPending(null);
       setErr(String(e));
     } finally {
       setPendingBusy(false);

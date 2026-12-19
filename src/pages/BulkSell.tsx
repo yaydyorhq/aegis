@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { requestQuote as requestPlan } from "../lib/swapQuote";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   CheckSquare,
@@ -79,6 +80,16 @@ export function BulkSellPage() {
   const [confirm, setConfirm] = useState<ConfirmKind>(null);
   const [loading, setLoading] = useState(true);
   const [preparing, setPreparing] = useState(false);
+  const planRevision = useRef(0);
+  useEffect(() => () => { planRevision.current++; }, []);
+
+  function invalidatePlan() {
+    planRevision.current++;
+    setPreparing(false);
+    setPlan(null);
+    setConfirm(null);
+  }
+
   const [approving, setApproving] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -261,7 +272,7 @@ export function BulkSellPage() {
       else next.add(id);
       return next;
     });
-    setPlan(null);
+    invalidatePlan();
     setResults([]);
   }
 
@@ -276,7 +287,7 @@ export function BulkSellPage() {
         n.contract.toLowerCase() === first.contract.toLowerCase(),
     );
     setSelected(new Set(sameCollection.map((n) => n.id)));
-    setPlan(null);
+    invalidatePlan();
     setResults([]);
   }
 
@@ -289,22 +300,19 @@ export function BulkSellPage() {
       setErr("Enter a price greater than zero.");
       return;
     }
-    setPreparing(true);
-    setErr(null);
     setResults([]);
-    try {
-      const next = await ipc<ListingPlan>("listing_prepare", {
-        itemIds: [...selected],
-        price: price.trim(),
-        durationDays,
-      });
-      setPlan(next);
-    } catch (e) {
-      setPlan(null);
-      setErr(String(e));
-    } finally {
-      setPreparing(false);
-    }
+    setPlan(null);
+    await requestPlan(
+      planRevision,
+      () => ipc<ListingPlan>("listing_prepare", {
+          itemIds: [...selected],
+          price: price.trim(),
+          durationDays,
+        }),
+      setPlan,
+      setErr,
+      setPreparing,
+    );
   }
 
   async function approve() {
@@ -347,7 +355,7 @@ export function BulkSellPage() {
         `Submitted ${ok}/${rows.length} listing(s).`,
         ok === rows.length ? "ok" : "warn",
       );
-      setPlan(null);
+      invalidatePlan();
       setSelected(new Set());
     } catch (e) {
       setErr(String(e));
@@ -468,7 +476,7 @@ export function BulkSellPage() {
               value={price}
               onChange={(e) => {
                 setPrice(e.target.value);
-                setPlan(null);
+                invalidatePlan();
               }}
               placeholder="0.05"
               inputMode="decimal"
@@ -487,7 +495,7 @@ export function BulkSellPage() {
               value={durationDays}
               onChange={(e) => {
                 setDurationDays(Number(e.target.value));
-                setPlan(null);
+                invalidatePlan();
               }}
               className="rounded-lg border border-line bg-bg px-3 py-2 text-[13px] outline-none focus:border-accent"
             >
@@ -518,7 +526,7 @@ export function BulkSellPage() {
               <button
                 onClick={() => {
                   setSelected(new Set());
-                  setPlan(null);
+                  invalidatePlan();
                   setResults([]);
                 }}
                 className="rounded-lg border border-line px-3 py-2 text-[13px] text-muted hover:text-fg"

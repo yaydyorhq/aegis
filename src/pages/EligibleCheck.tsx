@@ -66,7 +66,7 @@ export function EligibleCheckPage() {
   const [selected, setSelected] = useState<number[]>([]);
   const [chainId, setChainId] = useState("");
   const [collection, setCollection] = useState("");
-  const [matrix, setMatrix] = useState<StageMatrixResult | null>(null);
+  const [matrix, setMatrix] = useState<(StageMatrixResult & { chain_id: number }) | null>(null);
   const [history, setHistory] = useState<HistRow[]>([]);
   const [running, setRunning] = useState(false);
   const [queueing, setQueueing] = useState(false);
@@ -171,7 +171,7 @@ export function EligibleCheckPage() {
         chainId: Number(chainId),
         collection: collection.trim(),
       });
-      setMatrix(result);
+      setMatrix({ ...result, chain_id: Number(chainId) });
       await load();
     } catch (e2) {
       setErr(String(e2));
@@ -187,11 +187,12 @@ export function EligibleCheckPage() {
     walletIds: number[],
     opts: { scheduledAt?: number | null; draft?: boolean } = {},
   ): Promise<EnqueueBatchResult> {
+    if (!matrix) throw new Error("Run the eligibility check first.");
     return ipc<EnqueueBatchResult>("mint_opensea_enqueue", {
       args: {
         wallet_ids: walletIds,
-        chain_id: Number(chainId),
-        collection: collection.trim(),
+        chain_id: matrix.chain_id,
+        collection: matrix.collection,
         quantity: 1,
         token_id: "0",
         mode: "execute",

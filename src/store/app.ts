@@ -47,16 +47,19 @@ interface VaultState {
   lock: () => Promise<void>;
 }
 
+let vaultRevision = 0;
+
 export const useVaultStore = create<VaultState>((set, get) => ({
   status: null,
   loading: false,
   error: null,
   refresh: async () => {
+    const revision = ++vaultRevision;
     try {
       const status = await ipc<VaultStatus>("vault_status");
-      set({ status, error: null });
+      if (revision === vaultRevision) set({ status, error: null });
     } catch (e) {
-      set({ error: String(e) });
+      if (revision === vaultRevision) set({ error: String(e) });
     }
   },
   unlock: async (pass: string) => {
@@ -72,7 +75,10 @@ export const useVaultStore = create<VaultState>((set, get) => ({
   },
   lock: async () => {
     await ipc("vault_lock");
-    await get().refresh();
+    // A successful lock is authoritative even if the next status read fails.
+    ++vaultRevision;
+    const status = get().status;
+    set({ status: status ? { ...status, unlocked: false } : null, error: null });
   },
 }));
 
@@ -137,35 +143,65 @@ interface WalletState {
   refresh: () => Promise<void>;
 }
 
+let walletRevision = 0;
+
+function clearWallets() {
+  ++walletRevision;
+  const st = useWalletStore.getState();
+  if (st.wallets.length || st.groups.length || st.loading || st.error !== null) {
+    useWalletStore.setState({ wallets: [], groups: [], loading: false, error: null });
+  }
+}
+
 export const useWalletStore = create<WalletState>((set) => ({
   wallets: [],
   groups: [],
   loading: false,
   error: null,
   load: async () => {
+    if (!useVaultStore.getState().status?.unlocked) {
+      clearWallets();
+      return;
+    }
+    const revision = ++walletRevision;
     set({ loading: true });
     try {
       const [wallets, groups] = await Promise.all([
         ipc<WalletRow[]>("wallet_list"),
         ipc<WalletGroup[]>("group_list"),
       ]);
+      if (revision !== walletRevision || !useVaultStore.getState().status?.unlocked) return;
       set({ wallets, groups, loading: false, error: null });
     } catch (e) {
+      if (revision !== walletRevision || !useVaultStore.getState().status?.unlocked) return;
       set({ loading: false, error: String(e) });
     }
   },
   refresh: async () => {
+    if (!useVaultStore.getState().status?.unlocked) {
+      clearWallets();
+      return;
+    }
+    const revision = ++walletRevision;
     try {
       const [wallets, groups] = await Promise.all([
         ipc<WalletRow[]>("wallet_list"),
         ipc<WalletGroup[]>("group_list"),
       ]);
-      set({ wallets, groups, error: null });
+      if (revision !== walletRevision || !useVaultStore.getState().status?.unlocked) return;
+      set({ wallets, groups, loading: false, error: null });
     } catch (e) {
-      set({ error: String(e) });
+      if (revision !== walletRevision || !useVaultStore.getState().status?.unlocked) return;
+      set({ loading: false, error: String(e) });
     }
   },
 }));
+
+// Any lock or transition to unlocked=false clears wallet/group data immediately
+// and invalidates in-flight load/refresh calls.
+useVaultStore.subscribe((state) => {
+  if (!state.status?.unlocked) clearWallets();
+});
 
 /** Pure helpers usable outside React (or with useMemo in components). */
 export function groupNameMap(groups: WalletGroup[]): Map<number, string> {

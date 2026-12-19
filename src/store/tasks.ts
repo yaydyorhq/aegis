@@ -1,7 +1,8 @@
 import { create } from "zustand";
 import { ipc } from "../lib/ipc";
 import type { MintTaskRow } from "../lib/types";
-import { notifyOs, playChime } from "../lib/notify";
+import { useVaultStore } from "./app";
+import { notifyOs, playChime, stopChime } from "../lib/notify";
 import { pushToast } from "../components/ui";
 import { shortAddress } from "../lib/utils";
 
@@ -21,9 +22,15 @@ const seenIds = new Set<number>();
 const seenStatuses = new Map<number, string>();
 let primed = false;
 let suppressNewToast = false;
+let session = 0;
+let latestRequest = 0;
 let timer: number | null = null;
 
-function applyNotifications(next: MintTaskRow[]): void {
+function active(epoch: number): boolean {
+  return timer != null && epoch === session && !!useVaultStore.getState().status?.unlocked;
+}
+
+function applyNotifications(next: MintTaskRow[], epoch: number): void {
   const statusHits: { title: string; detail: string; tone: "ok" | "error" }[] =
     [];
   const newIds: number[] = [];
@@ -51,6 +58,7 @@ function applyNotifications(next: MintTaskRow[]): void {
             tone: "ok",
           });
         } else if (
+          t.status === "unconfirmed" ||
           t.status === "failed" ||
           t.status === "canceled" ||
           t.status === "cancelled"
@@ -82,7 +90,8 @@ function applyNotifications(next: MintTaskRow[]): void {
     // Mint results deserve to reach you even when the window is minimized —
     // an OS notification while hidden (the toast already covers the visible
     // case), and a chime either way. Both behind the Settings toggles.
-    if (document.hidden) void notifyOs(hit.title, hit.detail);
+    if (!active(epoch)) return;
+    if (document.hidden) void notifyOs(hit.title, hit.detail, () => active(epoch));
     playChime(hit.tone === "ok");
   }
 }
@@ -90,9 +99,13 @@ function applyNotifications(next: MintTaskRow[]): void {
 export const useMintTaskFeed = create<MintTaskFeed>((set) => ({
   tasks: [],
   refresh: async () => {
+    const epoch = session;
+    if (!active(epoch)) return;
+    const request = ++latestRequest;
     try {
       const t = await ipc<MintTaskRow[]>("mint_list");
-      applyNotifications(t);
+      if (!active(epoch) || request !== latestRequest) return;
+      applyNotifications(t, epoch);
       set({ tasks: t });
     } catch {
       /* keep the last known list on transient errors */
@@ -102,14 +115,31 @@ export const useMintTaskFeed = create<MintTaskFeed>((set) => ({
 
 /** The page that just enqueued already toasted — skip the duplicate. */
 export function suppressNextNewTaskToast(): void {
-  suppressNewToast = true;
+  if (active(session)) suppressNewToast = true;
 }
 
-/** Idempotent — safe under StrictMode double-effects. */
-export function startMintTaskFeed(): void {
-  if (timer != null) return;
-  void useMintTaskFeed.getState().refresh();
-  timer = window.setInterval(() => {
-    void useMintTaskFeed.getState().refresh();
-  }, 4000);
+/** Invalidate pending IPC and permission prompts synchronously on lock. */
+export function startMintTaskFeed() {
+  if (timer != null || !useVaultStore.getState().status?.unlocked) return;
+  const epoch = ++session;
+  const stop = () => {
+    if (epoch !== session) return;
+    session++;
+    unsubscribe();
+    if (timer != null) window.clearInterval(timer);
+    timer = null;
+    seenIds.clear();
+    seenStatuses.clear();
+    primed = false;
+    suppressNewToast = false;
+    useMintTaskFeed.setState({ tasks: [] });
+    stopChime();
+  };
+  const unsubscribe = useVaultStore.subscribe((state) => {
+    if (!state.status?.unlocked) stop();
+  });
+  const refresh = () => void useMintTaskFeed.getState().refresh();
+  timer = window.setInterval(refresh, 4000);
+  refresh();
+  return stop;
 }

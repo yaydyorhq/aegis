@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { shouldPollFunds } from "../../lib/fundPolling";
+import { formatUnits, parseUnitsToWei } from "../../lib/units";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { CheckCircle2, Clock, Copy, ExternalLink, Loader2, X, XCircle } from "lucide-react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { ipc } from "../../lib/ipc";
@@ -31,32 +33,6 @@ const STATUS_META: Record<
   skipped: { label: "Skipped", className: "text-muted", icon: XCircle },
 };
 
-function formatUnits(wei: string, decimals: number): string {
-  try {
-    const neg = wei.startsWith("-");
-    const digits = (neg ? wei.slice(1) : wei).replace(/^0x/, "");
-    if (decimals === 0) return (neg ? "-" : "") + digits;
-    const padded = digits.padStart(decimals + 1, "0");
-    const whole = padded.slice(0, padded.length - decimals);
-    let frac = padded.slice(padded.length - decimals).replace(/0+$/, "");
-    if (frac.length > 8) frac = frac.slice(0, 8);
-    const body = frac ? `${whole}.${frac}` : whole;
-    return (neg ? "-" : "") + body;
-  } catch {
-    return wei;
-  }
-}
-
-function parseUnitsToWei(input: string, decimals: number): string | null {
-  const t = input.trim();
-  if (!t || !/^\d+(\.\d+)?$/.test(t)) return null;
-  const [whole, fracRaw = ""] = t.split(".");
-  if (fracRaw.length > decimals) return null;
-  const frac = fracRaw.padEnd(decimals, "0");
-  const combined = `${whole}${frac}`.replace(/^0+(?=\d)/, "");
-  return combined || "0";
-}
-
 export function ManageFundsModal({ onClose }: { onClose: () => void }) {
   const { wallets, groups, load: loadWallets } = useWalletStore();
   // Esc closes; a running job keeps going in the backend runner (the UI poll
@@ -73,15 +49,15 @@ export function ManageFundsModal({ onClose }: { onClose: () => void }) {
   const [amount, setAmount] = useState("");
   const [groupFilter, setGroupFilter] = useState<GroupFilter>("all");
   const [preview, setPreview] = useState<FundPreview | null>(null);
-  const [previewing, setPreviewing] = useState(false);
+  const revision = useRef(0);
   const [starting, setStarting] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
   const [job, setJob] = useState<FundJobRow | null>(null);
   const [txs, setTxs] = useState<FundTxRow[]>([]);
-  const [jobDecimals, setJobDecimals] = useState<number>(18);
+  const [jobDecimals, setJobDecimals] = useState<number | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
-  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const pollEpoch = useRef(0);
 
   const groupNames = useMemo(() => groupNameMap(groups), [groups]);
   const enabledChains = useMemo(() => chains.filter((c) => c.enabled !== 0), [chains]);
@@ -96,9 +72,9 @@ export function ManageFundsModal({ onClose }: { onClose: () => void }) {
   const isNative = !tokenAddress.trim();
 
   const explorer = useMemo(() => {
-    if (!chain?.explorer) return null;
-    return chain.explorer.trim().replace(/\/+$/, "");
-  }, [chain]);
+    const target = chains.find((c) => c.chain_id === (job?.chain_id ?? chainId));
+    return target?.explorer?.trim().replace(/\/+$/, "") || null;
+  }, [chains, job?.chain_id, chainId]);
 
   const counts = useMemo(() => {
     const c = { confirmed: 0, confirming: 0, pending: 0, failed: 0, other: 0 };
@@ -115,10 +91,10 @@ export function ManageFundsModal({ onClose }: { onClose: () => void }) {
 
   const jobRunning = job?.status === "running";
 
-  const resetPreview = useCallback(() => setPreview(null), []);
 
   // Load chains + wallets + resume active job
   useEffect(() => {
+    let alive = true;
     void (async () => {
       try {
         const [c] = await Promise.all([
@@ -132,97 +108,95 @@ export function ManageFundsModal({ onClose }: { onClose: () => void }) {
         setErr(String(e));
       }
       try {
+        if (!alive) return;
         const active = await ipc<FundJobRow | null>("funds_active");
-        if (active) {
+        if (alive && active) {
           setJob(active);
           setStep("progress");
-          const [rows, meta] = await Promise.all([
-            ipc<FundTxRow[]>("funds_job_txs", { jobId: active.id }),
-            active.asset === "native"
-              ? Promise.resolve<[number, string]>([18, ""])
-              : ipc<[number, string]>("funds_asset_meta", {
-                  chainId: active.chain_id,
-                  asset: active.asset,
-                }),
-          ]);
-          setJobDecimals(meta[0]);
-          setTxs(rows);
+          setJobDecimals(active.asset === "native" ? 18 : null);
         }
-      } catch {
-        /* no active job */
+      } catch (e) {
+        if (alive) setErr(String(e));
       }
     })();
-    return () => {
-      if (pollRef.current) clearInterval(pollRef.current);
-    };
+    return () => { alive = false; };
   }, [loadWallets]);
 
-  // Poll while progress step + job running. `stopped` still settles in-flight
-  // rows in the background, so keep watching; `done` is terminal.
+  // Metadata can remain unavailable even after the transfers settle.
   useEffect(() => {
-    if (step !== "progress" || !job) return;
-    if (job.status !== "running" && job.status !== "stopped") return;
-    const tick = async () => {
+    if (!job || jobDecimals !== null) return;
+    let alive = true;
+    let timer: number | undefined;
+    const { chain_id: chainId, asset } = job;
+    const resolve = async () => {
       try {
-        const [j, rows] = await Promise.all([
-          ipc<FundJobRow>("funds_job", { id: job.id }),
-          ipc<FundTxRow[]>("funds_job_txs", { jobId: job.id }),
-        ]);
-        setJob(j);
-        setTxs(rows);
+        const [decimals] = await ipc<[number, string]>("funds_asset_meta", { chainId, asset });
+        if (alive) setJobDecimals(decimals);
       } catch {
-        /* transient */
+        if (alive) timer = window.setTimeout(resolve, 3000);
       }
     };
-    void tick();
-    pollRef.current = setInterval(() => void tick(), 1500);
+    void resolve();
     return () => {
-      if (pollRef.current) clearInterval(pollRef.current);
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [job?.id, job?.chain_id, job?.asset, jobDecimals]);
+
+  // Fetch fresh rows on resume or stop, even when local rows are empty.
+  useEffect(() => {
+    if (step !== "progress" || !job) return;
+    const epoch = ++pollEpoch.current;
+    const id = job.id;
+    let timer: number | undefined;
+    const tick = async () => {
+      try {
+        const j = await ipc<FundJobRow>("funds_job", { id });
+        if (epoch !== pollEpoch.current) return;
+        const rows = await ipc<FundTxRow[]>("funds_job_txs", { jobId: id });
+        if (epoch !== pollEpoch.current) return;
+        setJob(j);
+        setTxs(rows);
+        if (!shouldPollFunds(j.status, rows)) return;
+      } catch {
+        // Retry transient failures without overlapping requests.
+      }
+      if (epoch === pollEpoch.current) timer = window.setTimeout(tick, 1500);
+    };
+    void tick();
+    return () => {
+      pollEpoch.current++;
+      window.clearTimeout(timer);
     };
   }, [step, job?.id, job?.status]);
 
-  // Debounced preview
-  useEffect(() => {
-    if (step !== "config") return;
-    if (!chainId || anchorWalletId === "" || peerIds.length === 0 || !amount.trim()) {
-      setPreview(null);
-      return;
-    }
-    const t = setTimeout(() => void runPreview(true), 400);
-    return () => clearTimeout(t);
+  // Invalidate both automatic and pre-submit checks on edits or dismissal.
+  useLayoutEffect(() => {
+    setPreview(null);
+    setErr(null);
+    const t = setTimeout(() => {
+      if (step === "config" && chainId && anchorWalletId && peerIds.length && amount.trim()) {
+        void runPreview();
+      }
+    }, 400);
+    return () => {
+      revision.current++;
+      clearTimeout(t);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [step, chainId, anchorWalletId, peerIds, amount, amountMode, mode, tokenAddress]);
 
-  async function runPreview(silent = false) {
+  async function runPreview() {
     if (chainId === "" || anchorWalletId === "") return null;
-    // First pass for an ERC-20 has no cached decimals — resolve them BEFORE
-    // parsing the amount, or a 6-decimal token gets read as 18 and the
-    // preview shows the wrong scale (Start re-resolves; the display misled).
-    let decimals = isNative ? 18 : (preview?.decimals ?? -1);
-    if (!isNative && decimals < 0) {
-      try {
-        const meta = await ipc<[number, string]>("funds_asset_meta", {
-          chainId,
-          asset: tokenAddress.trim(),
-        });
-        decimals = meta[0];
-      } catch {
-        if (!silent) {
-          setErr("Cannot read token decimals — check the contract address and chain");
-        }
-        return null;
-      }
-    }
-    const wei = parseUnitsToWei(amount, decimals);
-    if (!wei) {
-      if (!silent) setErr("Invalid amount");
-      return null;
-    }
-    if (!silent) {
-      setPreviewing(true);
-      setErr(null);
-    }
+    const current = revision.current;
     try {
+      const decimals = isNative ? 18 : (await ipc<[number, string]>("funds_asset_meta", {
+        chainId,
+        asset: tokenAddress.trim(),
+      }))[0];
+      if (revision.current !== current) return null;
+      const wei = parseUnitsToWei(amount, decimals);
+      if (!wei || (amountMode === "fixed" && wei === "0")) throw new Error("Check the amount and token precision.");
       const args: FundsStartArgs = {
         mode,
         amount_mode: amountMode,
@@ -233,49 +207,40 @@ export function ManageFundsModal({ onClose }: { onClose: () => void }) {
         peer_wallet_ids: peerIds,
       };
       const p = await ipc<FundPreview>("funds_preview", { args });
+      if (revision.current !== current) return null;
+      if (p.decimals !== decimals) throw new Error("Token precision changed. Check the asset.");
       setPreview(p);
-      if (!silent) setErr(null);
-      return p;
+      setErr(null);
+      return { p, args };
     } catch (e) {
-      if (!silent) setErr(String(e));
-      else setPreview(null);
+      if (revision.current === current) setErr(String(e));
       return null;
-    } finally {
-      if (!silent) setPreviewing(false);
     }
   }
 
   async function onStart() {
+    if (!preview || starting) return;
     setStarting(true);
     setErr(null);
     try {
-      const p = await runPreview(true);
-      if (!p) {
-        setErr("Preview failed — check amount, chain, and balances");
-        return;
-      }
+      const check = await runPreview();
+      if (!check) return;
+      const { p, args } = check;
       if (p.rows.every((r) => r.skip_reason)) {
         setErr("Every transfer would be skipped — adjust amount/target");
         return;
       }
-      const wei = parseUnitsToWei(amount, p.decimals);
-      if (!wei) {
-        setErr("Invalid amount");
+      if (p.rows.length !== preview.rows.length || p.rows.some((row, i) => {
+        const old = preview.rows[i];
+        return row.from_address !== old.from_address || row.to_address !== old.to_address ||
+          row.send_wei !== old.send_wei || row.skip_reason !== old.skip_reason;
+      }) || p.decimals !== preview.decimals) {
+        setErr("Transfers changed. Review the updated preview before starting.");
         return;
       }
-      const args: FundsStartArgs = {
-        mode,
-        amount_mode: amountMode,
-        asset: isNative ? "native" : tokenAddress.trim(),
-        chain_id: chainId as number,
-        amount_wei: wei,
-        anchor_wallet_id: anchorWalletId as number,
-        peer_wallet_ids: peerIds,
-      };
       const j = await ipc<FundJobRow>("funds_start", { args });
       setJob(j);
-      const rows = await ipc<FundTxRow[]>("funds_job_txs", { jobId: j.id });
-      setTxs(rows);
+      setJobDecimals(p.decimals);
       setStep("progress");
       pushToast("Fund job started", "ok", `${j.total_count} transfer(s) queued`);
     } catch (e) {
@@ -289,9 +254,8 @@ export function ManageFundsModal({ onClose }: { onClose: () => void }) {
     if (!job) return;
     try {
       const j = await ipc<FundJobRow>("funds_stop", { jobId: job.id });
+      if (j.status !== job.status) pollEpoch.current++;
       setJob(j);
-      const rows = await ipc<FundTxRow[]>("funds_job_txs", { jobId: job.id });
-      setTxs(rows);
       pushToast("Fund job stopped", "warn");
     } catch (e) {
       setErr(String(e));
@@ -392,7 +356,6 @@ export function ManageFundsModal({ onClose }: { onClose: () => void }) {
                     value={tokenAddress}
                     onChange={(e) => {
                       setTokenAddress(e.target.value);
-                      resetPreview();
                     }}
                     placeholder="Leave blank for native token"
                     spellCheck={false}
@@ -408,7 +371,6 @@ export function ManageFundsModal({ onClose }: { onClose: () => void }) {
                       // Token contracts are chain-specific — a pasted address
                       // from another chain only produces confusing previews.
                       setTokenAddress("");
-                      resetPreview();
                     }}
                     className="w-full rounded-lg border border-line bg-bg px-3 py-2 text-[13px] outline-none focus:border-accent"
                   >
@@ -440,7 +402,6 @@ export function ManageFundsModal({ onClose }: { onClose: () => void }) {
                         setAnchorWalletId(peerIds[0]);
                         setPeerIds([anchorWalletId as number]);
                       }
-                      resetPreview();
                     }}
                     className={`rounded-xl border px-4 py-3 text-left transition ${
                       mode === m
@@ -473,7 +434,6 @@ export function ManageFundsModal({ onClose }: { onClose: () => void }) {
                       setPeerIds((ids) =>
                         ids.filter((id) => id !== Number(e.target.value)),
                       );
-                      resetPreview();
                     }}
                     className="w-full rounded-lg border border-line bg-bg px-3 py-2 text-[13px] outline-none focus:border-accent"
                   >
@@ -511,7 +471,6 @@ export function ManageFundsModal({ onClose }: { onClose: () => void }) {
                     type="button"
                     onClick={() => {
                       setAmountMode(m);
-                      resetPreview();
                     }}
                     className={`rounded-lg border px-3 py-2 text-[12px] font-medium transition ${
                       amountMode === m
@@ -532,7 +491,6 @@ export function ManageFundsModal({ onClose }: { onClose: () => void }) {
                     value={amount}
                     onChange={(e) => {
                       setAmount(e.target.value);
-                      resetPreview();
                     }}
                     placeholder="0.0"
                     inputMode="decimal"
@@ -649,7 +607,6 @@ export function ManageFundsModal({ onClose }: { onClose: () => void }) {
                           type="button"
                           onClick={() => {
                             togglePeer(w.id);
-                            resetPreview();
                           }}
                           title={w.address}
                           className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[12px] transition ${
@@ -725,7 +682,7 @@ export function ManageFundsModal({ onClose }: { onClose: () => void }) {
                         </div>
                         <div className="text-right font-medium text-fg">
                           {t.amount_wei && t.amount_wei !== "0"
-                            ? formatUnits(t.amount_wei, jobDecimals)
+                            ? jobDecimals == null ? `${t.amount_wei} raw units` : formatUnits(t.amount_wei, jobDecimals)
                             : "—"}
                         </div>
                         <div className="flex items-center gap-1.5">
@@ -812,7 +769,7 @@ export function ManageFundsModal({ onClose }: { onClose: () => void }) {
                   onClick={() => void onStart()}
                   disabled={
                     starting ||
-                    previewing ||
+                    !preview ||
                     chainId === "" ||
                     anchorWalletId === "" ||
                     peerIds.length === 0 ||

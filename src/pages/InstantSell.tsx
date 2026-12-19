@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { latestApproval } from "../lib/saleTasks";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { requestQuote as requestPlan } from "../lib/swapQuote";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   CheckSquare,
@@ -71,6 +73,16 @@ export function InstantSellPage() {
   const [confirm, setConfirm] = useState<ConfirmKind>(null);
   const [loading, setLoading] = useState(true);
   const [preparing, setPreparing] = useState(false);
+  const planRevision = useRef(0);
+  useEffect(() => () => { planRevision.current++; }, []);
+
+  function invalidatePlan() {
+    planRevision.current++;
+    setPreparing(false);
+    setPlan(null);
+    setConfirm(null);
+  }
+
   const [approving, setApproving] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -210,7 +222,7 @@ export function InstantSellPage() {
       else next.add(id);
       return next;
     });
-    setPlan(null);
+    invalidatePlan();
     setResults([]);
   }
 
@@ -223,7 +235,7 @@ export function InstantSellPage() {
         n.contract.toLowerCase() === first.contract.toLowerCase(),
     );
     setSelected(new Set(sameCollection.map((n) => n.id)));
-    setPlan(null);
+    invalidatePlan();
     setResults([]);
   }
 
@@ -232,21 +244,18 @@ export function InstantSellPage() {
       setErr("Select at least one NFT from a collection.");
       return;
     }
-    setPreparing(true);
-    setErr(null);
     setResults([]);
-    try {
-      const next = await ipc<InstantSellPlan>("instant_sell_prepare", {
-        itemIds: [...selected],
-        minPrice: minPrice.trim() || null,
-      });
-      setPlan(next);
-    } catch (e) {
-      setPlan(null);
-      setErr(String(e));
-    } finally {
-      setPreparing(false);
-    }
+    setPlan(null);
+    await requestPlan(
+      planRevision,
+      () => ipc<InstantSellPlan>("instant_sell_prepare", {
+          itemIds: [...selected],
+          minPrice: minPrice.trim() || null,
+        }),
+      setPlan,
+      setErr,
+      setPreparing,
+    );
   }
 
   async function queueApprovals() {
@@ -256,6 +265,7 @@ export function InstantSellPage() {
     setErr(null);
     try {
       const rows = await ipc<MintTaskRow[]>("instant_sell_approve", {
+        preview: plan.sales,
         itemIds: [...selected],
         minPrice: minPrice.trim() || null,
       });
@@ -275,10 +285,13 @@ export function InstantSellPage() {
     setErr(null);
     try {
       const res = await ipc<InstantSellSubmitResult>("instant_sell_submit", {
+        preview: plan.sales,
         itemIds: [...selected],
         minPrice: minPrice.trim() || null,
         rpcEndpoints: null,
       });
+      invalidatePlan();
+      setSelected(new Set());
       setResults(res.results);
       setSellTasks(await ipc<MintTaskRow[]>("instant_sell_list"));
       if (res.failed === 0) {
@@ -314,20 +327,14 @@ export function InstantSellPage() {
     }
   }
 
-  const approvalsReady = useMemo(() => {
-    if (!plan) return false;
-    if (plan.approvals.length === 0) return true;
-    return plan.approvals.every((a) =>
-      approvalTasks.some(
-        (t) =>
-          t.wallet_id === a.wallet_id &&
-          t.chain_id === a.chain_id &&
-          t.contract.toLowerCase() === a.to.toLowerCase() &&
-          (t.calldata ?? "").toLowerCase() === a.data.toLowerCase() &&
-          t.status === "confirmed",
-      ),
-    );
-  }, [plan, approvalTasks]);
+  const planApprovals = useMemo(
+    () => plan?.approvals.map((approval) => ({
+      approval,
+      task: latestApproval(approvalTasks, approval),
+    })) ?? [],
+    [plan, approvalTasks],
+  );
+  const approvalsReady = planApprovals.every(({ task }) => task?.status === "confirmed");
 
   return (
     <div className="p-6">
@@ -440,7 +447,7 @@ export function InstantSellPage() {
               value={minPrice}
               onChange={(e) => {
                 setMinPrice(e.target.value);
-                setPlan(null);
+                invalidatePlan();
               }}
               placeholder="0.00 (accept any active bid)"
               spellCheck={false}
@@ -498,7 +505,7 @@ export function InstantSellPage() {
               <button
                 onClick={() => {
                   setSelected(new Set());
-                  setPlan(null);
+                  invalidatePlan();
                   setResults([]);
                 }}
                 className="rounded-lg border border-line px-3 py-2 text-[13px] text-muted hover:text-fg"
@@ -555,10 +562,25 @@ export function InstantSellPage() {
               </div>
             </div>
 
+            {planApprovals.length > 0 && (
+              <div className="space-y-1 text-[12px]" aria-live="polite">
+                {planApprovals.map(({ approval, task }) => (
+                  <div key={approval.wallet_id + approval.data}>
+                    Wallet #{approval.wallet_id} · Approval {task ? "#" + task.id + " · " + task.status : "required"}
+                    {task?.error && task.status !== "confirmed" && (
+                      <div className="break-words text-danger">{task.error}</div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
             {plan.sales.length > 0 ? (
               <div className="overflow-hidden rounded-lg border border-line bg-bg">
                 <div className="border-b border-line px-3 py-1.5 font-mono text-[10px] uppercase tracking-[0.1em] text-muted">
                   Planned Offer Ladder ({plan.sales.length} sale(s))
+                  <span className="ml-2 normal-case">
+                    {plan.collection.currency.symbol} · {plan.collection.currency.address}
+                  </span>
                 </div>
                 <div className="divide-y divide-line">
                   {plan.sales.map((s) => (
@@ -577,6 +599,11 @@ export function InstantSellPage() {
                       <div className="flex items-center gap-3 font-mono text-[11.5px]">
                         <span className="text-muted">
                           bid {shortAddress(s.offer_hash, 4)}
+                        </span>
+                        <span className="text-muted">
+                          {/^(0x)0{64}$/i.test(s.fulfiller_conduit_key)
+                            ? "Seaport direct"
+                            : "OpenSea conduit"}
                         </span>
                         <span className="text-muted">
                           gross {s.gross_display} {s.currency_symbol}
