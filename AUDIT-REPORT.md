@@ -1,5 +1,7 @@
 # Aegis — Comprehensive Code Audit Report
 
+> **Historical report.** See the [18 December 2026 review](AUDIT-2026-12-18.md) for the current fixes, remaining advisories and test results. The conclusions below describe an earlier revision.
+
 **Repo:** `yaydyorhq/aegis`
 **Stack:** Tauri 2 (Rust) + React 19 + TypeScript + Tailwind v4 + SQLite
 **LOC:** 12,278 Rust + 7,167 TypeScript = **19,445 total**
