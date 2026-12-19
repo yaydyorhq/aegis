@@ -195,21 +195,17 @@ fn decode_abi_or_bytes32_string(hex_data: &str) -> Option<String> {
         return None;
     }
     let bytes = hex::decode(raw).ok()?;
-    if bytes.len() >= 64 {
-        // Dynamic string: offset (32) + len (32) + utf8
-        let len = usize::from_be_bytes(bytes[56..64].try_into().ok()?);
-        if len > 0 && 64 + len <= bytes.len() {
-            let s = String::from_utf8_lossy(&bytes[64..64 + len])
-                .trim_matches('\0')
-                .trim()
-                .to_string();
-            if !s.is_empty() {
-                return Some(s);
-            }
+    let payload = if bytes.len() == 32 {
+        bytes.as_slice()
+    } else {
+        // A single dynamic return value must start at offset 32.
+        if U256::from_be_slice(bytes.get(..32)?) != U256::from(32) {
+            return None;
         }
-    }
-    // Fallback: bytes32 ASCII string
-    let s = String::from_utf8_lossy(&bytes[..32.min(bytes.len())])
+        let len = usize::try_from(U256::from_be_slice(bytes.get(32..64)?)).ok()?;
+        bytes.get(64..64usize.checked_add(len)?)?
+    };
+    let s = String::from_utf8_lossy(payload)
         .trim_matches('\0')
         .trim()
         .to_string();
@@ -530,6 +526,37 @@ fn direct_wrap_unwrap_quote(
     None
 }
 
+fn swap_gas_reserve(is_max: bool, native: bool, reserve: Option<&str>) -> AppResult<U256> {
+    if !is_max || !native {
+        return Ok(U256::ZERO);
+    }
+    let value = reserve.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("0.0003");
+    parse_decimal_units(value, 18)
+}
+
+// Pin independently of the quote. https://api.relay.link/chains (2026-12-18):
+// contracts.v3/v3.2.approvalProxy and protocol.v2.depository for EVM chains.
+fn trusted_relay_spender(chain: i64, spender: &str) -> bool {
+    match chain {
+        1 | 10 | 56 | 100 | 130 | 137 | 143 | 146 | 169 | 196 | 288 | 324 | 360 | 480
+        | 747 | 988 | 999 | 1868 | 2020 | 2818 | 4217 | 4326 | 4663 | 5031 | 5042
+        | 8453 | 9745 | 33139 | 34443 | 42018 | 42161 | 42220 | 43114 | 48900 | 57073
+        | 60808 | 80094 | 97477 | 98866 | 99901 | 534352 | 685689 | 747474 | 7777777 => matches!(
+            spender,
+            "0xccc88a9d1b4ed6b0eaba998850414b24f1c315be"
+                | "0x5567954cd026cebfe486062cb75848e0f1c12e58"
+                | "0x4cd00e387622c35bddb9b4c962c136462338bc31"
+        ),
+        25 | 1088 | 5000 | 59144 => matches!(
+            spender,
+            "0x8754bc615047de01228a7527b712806a71a8dc9a"
+                | "0xe4dfbd5e6784db1058124e2c87554c0591f0fb7b"
+                | "0x59916da825d2d2ec1bf878d71c88826f6633ecca"
+        ),
+        _ => false,
+    }
+}
+
 pub fn parse_relay_quote(
     payload: &Value,
     wallet_address: &str,
@@ -552,6 +579,7 @@ pub fn parse_relay_quote(
         .filter(|s| !s.is_empty());
     let mut execute_steps = 0usize;
     let mut approve_steps = 0usize;
+    let mut approved_spender = None;
     let mut native_value_total = U256::ZERO;
 
     for step in steps_arr {
@@ -642,7 +670,13 @@ pub fn parse_relay_quote(
         {
             return Err(malformed("Relay step calldata is not valid even-length hex"));
         }
-        let data = format!("0x{}", data_hex.to_ascii_lowercase());
+        let mut data = format!("0x{}", data_hex.to_ascii_lowercase());
+        if to[2..].bytes().all(|b| b == b'0') {
+            return Err(malformed("Relay step target cannot be the zero address"));
+        }
+        if is_execute && data[2..].starts_with(ERC20_APPROVE_SELECTOR) {
+            return Err(malformed("Relay execute step cannot grant an approval"));
+        }
         let value_raw = data_obj
             .get("value")
             .and_then(|v| {
@@ -675,6 +709,20 @@ pub fn parse_relay_quote(
                     "Relay approve calldata is not valid ERC-20 approve(address,uint256)",
                 ));
             }
+            let allowance = U256::from_str_radix(&body[72..], 16)
+                .map_err(|_| malformed("invalid Relay approve amount"))?;
+            let spender = format!("0x{}", &body[32..72]);
+            if !trusted_relay_spender(origin_chain_id, &spender) {
+                return Err(malformed("unverified Relay approval spender"));
+            }
+            if allowance < amount_in || amount_in.is_zero() {
+                return Err(malformed("Relay approval does not cover the exact input"));
+            }
+            approved_spender = Some(spender);
+            // Never queue a buffered or unlimited allowance.
+            data.replace_range(74.., &format!("{amount_in:064x}"));
+        } else if approved_spender.as_ref().is_some_and(|spender| spender != &to) {
+            return Err(malformed("Relay execution target differs from approved spender"));
         }
         if token_in.is_native {
             native_value_total = native_value_total
@@ -742,9 +790,9 @@ pub fn parse_relay_quote(
     if steps.is_empty() {
         return Err(malformed("Relay quote returned no executable step items"));
     }
-    if token_in.is_native && native_value_total.is_zero() {
+    if token_in.is_native && native_value_total != amount_in {
         return Err(malformed(
-            "Relay quote did not attach the native input value",
+            "Relay quote must attach the exact native input value",
         ));
     }
 
@@ -763,44 +811,33 @@ pub fn parse_relay_quote(
     }
     let operation = operation.to_string();
 
-    if let Some(cur_in) = details.get("currencyIn").and_then(Value::as_object) {
-        if let Some(in_addr) = cur_in
-            .get("currency")
-            .and_then(|c| c.get("address"))
-            .and_then(Value::as_str)
-        {
-            if !in_addr.eq_ignore_ascii_case(&token_in.address) {
-                return Err(malformed(format!(
-                    "Relay currencyIn {in_addr} does not match requested input {}",
-                    token_in.address
-                )));
-            }
-        }
-    }
-    let cur_out = details
-        .get("currencyOut")
-        .and_then(Value::as_object)
-        .ok_or_else(|| malformed("Relay quote is missing currencyOut"))?;
-    if let Some(out_cur) = cur_out.get("currency").and_then(Value::as_object) {
-        if let Some(out_addr) = out_cur.get("address").and_then(Value::as_str) {
-            if !out_addr.eq_ignore_ascii_case(&token_out.address) {
-                return Err(malformed(format!(
-                    "Relay currencyOut {out_addr} does not match requested output {}",
-                    token_out.address
-                )));
-            }
-        }
-        if let Some(out_chain) = out_cur
+    for (field, token, chain) in [
+        ("currencyIn", token_in, origin_chain_id),
+        ("currencyOut", token_out, destination_chain_id),
+    ] {
+        let currency = details
+            .get(field)
+            .and_then(|v| v.get("currency"))
+            .ok_or_else(|| malformed(format!("Relay quote is missing {field}.currency")))?;
+        let address = currency.get("address").and_then(Value::as_str);
+        let chain_id = currency
             .get("chainId")
-            .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
+            .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()));
+        if !address.is_some_and(|a| a.eq_ignore_ascii_case(&token.address))
+            || chain_id != Some(chain)
         {
-            if out_chain != destination_chain_id {
-                return Err(malformed(format!(
-                    "Relay currencyOut chainId {out_chain} does not match destination chain {destination_chain_id}"
-                )));
-            }
+            return Err(malformed(format!("missing or mismatched Relay {field} address or chain")));
         }
     }
+    // A larger allowance may be normalized, but a different trade amount
+    // would describe a different swap. Some routes omit this optional field.
+    if let Some(raw) = details["currencyIn"].get("amount") {
+        let amount = raw.as_str().ok_or_else(|| malformed("invalid Relay currencyIn amount"))?;
+        if parse_u256_str(amount, "amountIn")? != amount_in {
+            return Err(malformed("Relay currencyIn amount differs from the requested input"));
+        }
+    }
+    let cur_out = &details["currencyOut"];
     let amount_out_u256 = parse_u256_str(
         cur_out
             .get("amount")
@@ -815,6 +852,9 @@ pub fn parse_relay_quote(
             .ok_or_else(|| malformed("Relay quote is missing minimumAmount"))?,
         "minimumAmount",
     )?;
+    if min_out_u256.is_zero() || min_out_u256 > amount_out_u256 {
+        return Err(malformed("Relay minimumAmount must be positive and at most amountOut"));
+    }
 
     let rate = details.get("rate").and_then(|v| {
         v.as_str()
@@ -897,6 +937,18 @@ async fn fetch_quote_with_assets(
 ) -> AppResult<SwapQuoteResult> {
     let wallet = wallet_store::get_wallet(wallet_id)?;
     let user_addr = normalize_address(&wallet.address, "wallet")?;
+    request_relay_quote(user_addr, origin_chain_id, dest_chain, token_in, token_out, amount, slippage_bps).await
+}
+
+async fn request_relay_quote(
+    user_addr: String,
+    origin_chain_id: i64,
+    dest_chain: i64,
+    token_in: &SwapAsset,
+    token_out: &SwapAsset,
+    amount: &str,
+    slippage_bps: Option<u32>,
+) -> AppResult<SwapQuoteResult> {
     if origin_chain_id == dest_chain && token_in.address.eq_ignore_ascii_case(&token_out.address) {
         return Err(malformed("select two different tokens to swap"));
     }
@@ -1044,14 +1096,7 @@ pub async fn enqueue_swaps(
         return Err(malformed("select two different tokens to swap"));
     }
     let is_max = amount_mode.trim().eq_ignore_ascii_case("max");
-    let gas_reserve = match gas_reserve_eth
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(s) => parse_decimal_units(s, 18)?,
-        None => parse_decimal_units("0.0003", 18)?,
-    };
+    let gas_reserve = swap_gas_reserve(is_max, token_in.is_native, gas_reserve_eth.as_deref())?;
 
     let balances = if is_max {
         fetch_balances(
@@ -1116,38 +1161,23 @@ pub async fn enqueue_swaps(
 
         match quote_res {
             Ok(quote) => {
-                let mut wallet_tasks = Vec::with_capacity(quote.steps.len());
-                let mut step_err: Option<String> = None;
-                for step in &quote.steps {
-                    let args = EnqueueArgs {
-                        wallet_id: wid,
-                        chain_id: step.chain_id,
-                        contract: step.to.clone(),
-                        quantity: 1,
-                        value_wei: Some(step.value.clone()),
-                        function_name: Some(format!("{}:{}", quote.operation, step.step_id)),
-                        parameters: step.request_id.clone().or_else(|| quote.request_id.clone()),
-                        is_hex: true,
-                        calldata: Some(step.data.clone()),
-                        gas_limit: step.gas_limit.clone(),
-                        mode: Some("execute".into()),
-                        rpc_endpoints: rpc_endpoints.clone(),
-                        ..Default::default()
-                    };
-                    match mint::enqueue_inner(args, "pending", "swap") {
-                        Ok(t) => wallet_tasks.push(t),
-                        Err(e) => {
-                            step_err = Some(e.to_string());
-                            break;
-                        }
-                    }
-                }
-                if let Some(err) = step_err {
-                    // Roll back any partially enqueued earlier steps (e.g. approve)
-                    // so they do not fire without their paired swap step.
-                    for t in &wallet_tasks {
-                        let _ = mint::cancel_task(t.id);
-                    }
+                let batch = quote.steps.iter().map(|step| EnqueueArgs {
+                    wallet_id: wid,
+                    chain_id: step.chain_id,
+                    contract: step.to.clone(),
+                    quantity: 1,
+                    value_wei: Some(step.value.clone()),
+                    function_name: Some(format!("{}:{}", quote.operation, step.step_id)),
+                    parameters: quote.request_id.clone().or_else(|| step.request_id.clone()),
+                    is_hex: true,
+                    calldata: Some(step.data.clone()),
+                    gas_limit: step.gas_limit.clone(),
+                    mode: Some("execute".into()),
+                    rpc_endpoints: rpc_endpoints.clone(),
+                    ..Default::default()
+                }).collect();
+                let wallet_tasks = mint::enqueue_batch(batch, "pending", "swap");
+                if let Err(err) = wallet_tasks {
                     failed_wallets += 1;
                     results.push(SwapWalletRunResult {
                         wallet_id: wid,
@@ -1165,9 +1195,9 @@ pub async fn enqueue_swaps(
                         request_id: quote.request_id,
                         ok: false,
                         task_ids: Vec::new(),
-                        error: Some(err),
+                        error: Some(err.to_string()),
                     });
-                } else {
+                } else if let Ok(wallet_tasks) = wallet_tasks {
                     let wallet_task_ids: Vec<i64> = wallet_tasks.iter().map(|t| t.id).collect();
                     tasks.extend(wallet_tasks);
                     queued_wallets += 1;
@@ -1293,6 +1323,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn token_string_rejects_bad_offsets_and_overflowing_lengths() {
+        let decode = |offset: U256, len: U256| {
+            decode_abi_or_bytes32_string(&format!("0x{offset:064x}{len:064x}414243"))
+        };
+        let offset = U256::from(32);
+        assert_eq!(decode(offset, U256::from(3)).as_deref(), Some("ABC"));
+        assert!(decode(U256::MAX, U256::from(3)).is_none());
+        for len in [U256::MAX, U256::from(usize::MAX), U256::from(4)] {
+            assert!(decode(offset, len).is_none());
+        }
+        assert_eq!(decode_abi_or_bytes32_string(&format!("414243{}", "00".repeat(29))).as_deref(), Some("ABC"));
+    }
+
+    #[test]
     fn builds_weth_deposit_and_withdraw_calldata() {
         assert_eq!(build_weth_deposit_calldata(), "0xd0e30db0");
         let wd = build_weth_withdraw_calldata(U256::from(1_000_000_000_000_000_000u64));
@@ -1330,7 +1374,9 @@ mod tests {
                 "operation": "swap",
                 "rate": "2500.12",
                 "totalImpact": { "percent": "-0.12" },
+                "currencyIn": { "currency": { "address": eth.address, "chainId": 4663 } },
                 "currencyOut": {
+                    "currency": { "address": usdg.address, "chainId": 4663 },
                     "amount": "1250060000",
                     "minimumAmount": "1243809700"
                 }
@@ -1348,6 +1394,14 @@ mod tests {
         assert_eq!(quote.amount_out_display, "1250.06");
         assert_eq!(quote.min_amount_out_display, "1243.8097");
         assert_eq!(quote.steps.len(), 1);
+        let mut partial = payload.clone();
+        partial["steps"][0]["items"][0]["data"]["value"] = json!("1");
+        assert!(parse_relay_quote(&partial, wallet, 4663, 4663, eth, usdg, amount_in).is_err());
+        for minimum in ["0", "1250060001"] {
+            let mut bad = payload.clone();
+            bad["details"]["currencyOut"]["minimumAmount"] = json!(minimum);
+            assert!(parse_relay_quote(&bad, wallet, 4663, 4663, eth, usdg, amount_in).is_err());
+        }
     }
 
     #[test]
@@ -1381,7 +1435,9 @@ mod tests {
             }],
             "details": {
                 "operation": "swap",
+                "currencyIn": { "currency": { "address": eth.address, "chainId": 1 } },
                 "currencyOut": {
+                    "currency": { "address": usdc.address, "chainId": 8453 },
                     "amount": "1991169",
                     "minimumAmount": "1924664"
                 }
@@ -1454,6 +1510,38 @@ mod tests {
     }
 
     #[test]
+    fn only_native_max_parses_gas_reserve() {
+        for (max, native) in [(false, true), (true, false), (false, false)] {
+            assert_eq!(swap_gas_reserve(max, native, Some("bad")).unwrap(), U256::ZERO);
+        }
+        assert!(swap_gas_reserve(true, true, Some("bad")).is_err());
+        assert_eq!(swap_gas_reserve(true, true, None).unwrap(), U256::from(300000000000000u64));
+    }
+
+    /// Exercise real provider responses without loading any wallet, signing,
+    /// or enqueueing a transaction. Keep network access opt-in for CI.
+    #[tokio::test]
+    #[ignore = "requires the public Relay quote service"]
+    async fn live_relay_base_usdc_approval() {
+        let wallet = "0x1111111111111111111111111111111111111111";
+        let base = curated_assets_for_chain(8453, "ETH");
+        let usdc = base.iter().find(|a| a.symbol == "USDC").unwrap();
+        for destination in [8453, 1] {
+            let assets = curated_assets_for_chain(destination, "ETH");
+            let eth = assets.iter().find(|a| a.is_native).unwrap();
+            let quote = request_relay_quote(
+                wallet.to_string(), 8453, destination, usdc, eth, "100", None,
+            ).await.unwrap();
+            assert_eq!(quote.amount_in_wei, "100000000");
+            assert_eq!(quote.steps.len(), 2);
+            let approval = &quote.steps[0];
+            assert_eq!(approval.step_id, "approve");
+            assert_eq!(&approval.data[34..74], &quote.steps[1].to[2..]);
+            assert_eq!(&approval.data[74..], format!("{:064x}", 100_000_000u64));
+        }
+    }
+
+    #[test]
     fn validates_approve_step_and_normalizes_hex_gas_limit() {
         let wallet = "0x1111111111111111111111111111111111111111";
         let assets = curated_assets_for_chain(8453, "ETH");
@@ -1462,7 +1550,7 @@ mod tests {
         let amount_in = parse_decimal_units("100", 6).unwrap();
         let approve_cd = format!(
             "0x{ERC20_APPROVE_SELECTOR}{:0>64}{:064x}",
-            "2222222222222222222222222222222222222222",
+            "5567954cd026cebfe486062cb75848e0f1c12e58",
             amount_in
         );
         let payload = json!({
@@ -1488,7 +1576,7 @@ mod tests {
                     "items": [{
                         "data": {
                             "from": wallet,
-                            "to": "0x2222222222222222222222222222222222222222",
+                            "to": "0x5567954cd026cebfe486062cb75848e0f1c12e58",
                             "data": "0xabcdef",
                             "value": "0",
                             "chainId": 8453,
@@ -1499,7 +1587,7 @@ mod tests {
             ],
             "details": {
                 "operation": "swap",
-                "currencyIn": { "currency": { "address": usdc.address } },
+                "currencyIn": { "currency": { "address": usdc.address, "chainId": 8453 }, "amount": "100000000" },
                 "currencyOut": {
                     "currency": { "address": eth.address, "chainId": 8453 },
                     "amount": "50000000000000000",
@@ -1511,6 +1599,55 @@ mod tests {
         assert_eq!(q.steps.len(), 2);
         assert_eq!(q.steps[0].gas_limit.as_deref(), Some("70000"));
         assert_eq!(q.steps[1].gas_limit.as_deref(), Some("210000"));
+
+        let mut unlimited = payload.clone();
+        unlimited["steps"][0]["items"][0]["data"]["data"] =
+            json!(format!("{}{}", &approve_cd[..74], "f".repeat(64)));
+        let parse = |v: &Value| parse_relay_quote(v, wallet, 8453, 8453, usdc, eth, amount_in);
+        assert_eq!(parse(&unlimited).unwrap().steps[0].data, approve_cd);
+        let mut wrong_amount = unlimited.clone();
+        wrong_amount["details"]["currencyIn"]["amount"] = json!("100000001");
+        assert!(parse(&wrong_amount).is_err());
+        for amount in [amount_in - U256::from(1), amount_in + U256::from(1)] {
+            let mut adjusted = payload.clone();
+            adjusted["steps"][0]["items"][0]["data"]["data"] =
+                json!(format!("{}{amount:064x}", &approve_cd[..74]));
+            if amount < amount_in {
+                assert!(parse(&adjusted).is_err());
+            } else {
+                assert_eq!(parse(&adjusted).unwrap().steps[0].data, approve_cd);
+            }
+        }
+        for field in ["currencyIn", "currencyOut"] {
+            for (path, key) in [
+                ("/details".to_string(), field),
+                (format!("/details/{field}"), "currency"),
+                (format!("/details/{field}/currency"), "address"),
+                (format!("/details/{field}/currency"), "chainId"),
+            ] {
+                let mut missing = payload.clone();
+                let parent = missing.pointer_mut(&path).unwrap().as_object_mut().unwrap();
+                assert!(parent.remove(key).is_some());
+                assert!(parse(&missing).is_err());
+            }
+            for (key, wrong) in [("chainId", json!(1)), ("address", json!(wallet))] {
+                let mut mismatch = payload.clone();
+                mismatch["details"][field]["currency"][key] = wrong;
+                assert!(parse(&mismatch).is_err());
+            }
+        }
+        let mut wrong = payload.clone();
+        wrong["steps"][1]["items"][0]["data"]["to"] = json!(wallet);
+        assert!(parse(&wrong).is_err());
+        wrong["steps"][0]["items"][0]["data"]["data"] =
+            json!(format!("{}{}{}", &approve_cd[..34], &wallet[2..], &approve_cd[74..]));
+        assert!(parse(&wrong).is_err());
+        assert!(!trusted_relay_spender(25, "0x5567954cd026cebfe486062cb75848e0f1c12e58"));
+        assert!(trusted_relay_spender(8453, "0x4cd00e387622c35bddb9b4c962c136462338bc31"));
+
+        let mut disguised = payload.clone();
+        disguised["steps"][1]["items"][0]["data"]["data"] = json!(approve_cd);
+        assert!(parse_relay_quote(&disguised, wallet, 8453, 8453, usdc, eth, amount_in).is_err());
 
         // Reject approve targeting a different token contract
         let mut wrong_to = payload.clone();

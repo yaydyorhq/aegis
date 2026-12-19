@@ -116,14 +116,15 @@ fn entry_from_value(addr: &str, v: &serde_json::Value) -> AppResult<AllowlistEnt
             let t = s.trim();
             // bare signature (65 bytes) vs calldata vs empty
             let body = t.trim_start_matches("0x");
-            if body.len() == 130 {
+            let single_hex = !t.contains(['|', ',']) && body.bytes().all(|c| c.is_ascii_hexdigit());
+            if single_hex && body.len() == 130 {
                 Ok(AllowlistEntry {
                     address,
                     proof: None,
                     signature: Some(norm_hex(t)?),
                     calldata: None,
                 })
-            } else if body.len() >= 8 && body.len() % 2 == 0 && body.len() > 130 {
+            } else if single_hex && body.len().is_multiple_of(2) && body.len() > 130 {
                 Ok(AllowlistEntry {
                     address,
                     proof: None,
@@ -385,6 +386,20 @@ pub fn resolve_hex_template(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn odd_proof_lists_in_maps_are_not_calldata() {
+        let address = format!("0x{}", "11".repeat(20));
+        for sep in ["|", ","] {
+            for n in [3, 5, 7] {
+                let proof = vec![format!("0x{}", "ab".repeat(32)); n].join(sep);
+                let input = serde_json::json!({ &address: proof });
+                let entries = parse_allowlist(&input.to_string()).unwrap();
+                assert_eq!(entries[0].proof.as_ref().unwrap().len(), n);
+                assert!(entries[0].calldata.is_none());
+            }
+        }
+    }
 
     #[test]
     fn parses_address_array() {

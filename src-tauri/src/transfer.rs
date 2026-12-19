@@ -273,7 +273,7 @@ pub fn enqueue_transfers_with_amounts(
         });
     }
 
-    let mut out = Vec::with_capacity(prepared.len());
+    let mut batch = Vec::with_capacity(prepared.len());
     for p in prepared {
         let args = EnqueueArgs {
             wallet_id: p.wallet_id,
@@ -287,8 +287,9 @@ pub fn enqueue_transfers_with_amounts(
             rpc_endpoints: rpc_endpoints.clone(),
             ..Default::default()
         };
-        out.push(mint::enqueue_inner(args, "pending", "transfer")?);
+        batch.push(args);
     }
+    let out = mint::enqueue_batch(batch, "pending", "transfer")?;
     wallet_store::log_activity(
         "transfer.enqueue",
         &format!("Queued {} NFT transfer(s) to {to}", out.len()),

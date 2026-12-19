@@ -101,6 +101,7 @@ fn migrate(conn: &Connection) -> AppResult<()> {
     // on-chain before the drop opens (SeaDrop NotActive) is re-armed instead of
     // failed until this moment. NULL = legacy one-shot behavior.
     ensure_column(conn, "mint_tasks", "retry_until", "INTEGER")?;
+    ensure_column(conn, "mint_tasks", "war_rearms", "INTEGER NOT NULL DEFAULT 0")?;
     // Task family: "mint" (default), "transfer", or "approval". The same durable
     // scheduler, nonce allocator and receipt poller drive all three; the column
     // keeps the Minting, Transfer and Bulk Sell pages from listing each other's work.

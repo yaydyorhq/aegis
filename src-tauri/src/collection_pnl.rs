@@ -254,6 +254,12 @@ fn consideration_native_to(o: &FulfilledOrder, wallet: &str) -> U256 {
         .fold(U256::ZERO, |a, b| a.saturating_add(b.amount))
 }
 
+fn order_count(order: &FulfilledOrder) -> U256 {
+    let count = order.offer.iter().chain(&order.consideration)
+        .filter(|item| matches!(item.item_type, 2 | 3)).count();
+    U256::from(count.max(1))
+}
+
 /// Gross per-token price paid in this order (all-in, incl. fees):
 /// listing fulfilment → native consideration / NFTs offered;
 /// bid acceptance → native offered / NFTs in consideration.
@@ -331,10 +337,15 @@ fn account_wallet(
     wallet: &str,
     events: &[OwnershipEvent],
     txs: &HashMap<String, TxMeta>,
-    acq: &HashMap<String, u64>,
-    outc: &HashMap<String, u64>,
     contract: &str,
 ) -> WalletAcc {
+    // Count fallback acquisitions per wallet, excluding self-transfers.
+    let mut acq = HashMap::<&str, u64>::new();
+    for event in events {
+        if event.to == wallet && event.from != wallet {
+            *acq.entry(&event.tx_hash).or_default() += 1;
+        }
+    }
     let mut acc = WalletAcc::default();
     let mut gas_seen: HashSet<&str> = HashSet::new();
     for e in events {
@@ -353,10 +364,10 @@ fn account_wallet(
         let token = e.token_id.clone();
 
         if is_in {
-            let n = acq.get(&e.tx_hash).copied().unwrap_or(1).max(1) as u128;
+            let n = acq.get(e.tx_hash.as_str()).copied().unwrap_or(1).max(1) as u128;
             let (kind, cost, unknown) = if let Some(o) = order {
                 if !o.native_total.is_zero() {
-                    ("bought", o.native_total / U256::from(n), false)
+                    ("bought", o.native_total / order_count(o), false)
                 } else if order_has_erc20(o) {
                     ("bought", U256::ZERO, true)
                 } else {
@@ -390,11 +401,12 @@ fn account_wallet(
             acc.basis.insert(token.clone(), cost);
             acc.held.insert(token.clone());
         } else {
-            let n = outc.get(&e.tx_hash).copied().unwrap_or(1).max(1) as u128;
-            let basis = acc.basis.remove(&token).unwrap_or(U256::ZERO);
+            let basis = acc.basis.remove(&token);
             match order {
                 Some(o) => {
-                    let proceeds = consideration_native_to(o, wallet) / U256::from(n);
+                    acc.basis_unknown |= basis.is_none();
+                    let basis = basis.unwrap_or(U256::ZERO);
+                    let proceeds = consideration_native_to(o, wallet) / order_count(o);
                     if proceeds.is_zero() {
                         acc.unpriced_sales += 1;
                     } else {
@@ -668,7 +680,7 @@ pub fn resolve_targets(
 /// cheapest per-token native price where `contract`'s tokens change hands.
 /// Independent of OpenSea (works on chains/collections OpenSea has no stats for).
 async fn seaport_window_floor(
-    rpc_url: &str,
+    candidates: &[String],
     contract: &str,
     from: u64,
     to: u64,
@@ -678,8 +690,8 @@ async fn seaport_window_floor(
     }
     let mut best: Option<U256> = None;
     for exchange in [SEAPORT_16, SEAPORT_15] {
-        let logs = chain::get_logs_adaptive(
-            rpc_url,
+        let logs = chain::get_logs_adaptive_candidates(
+            candidates,
             from,
             to,
             Some(exchange),
@@ -794,6 +806,9 @@ pub async fn scan(
     fee_bps: u64,
     on_progress: &(dyn Fn(&str, u64, u64) + Sync),
 ) -> AppResult<CollectionPnlResult> {
+    if fee_bps >= 10_000 {
+        return Err(AppError::Invalid("fee must be below 10000 basis points".into()));
+    }
     let contract = contract.trim().to_lowercase();
     if !is_address(&contract) {
         return Err(AppError::Invalid("contract must be 0x + 40 hex".into()));
@@ -804,7 +819,11 @@ pub async fn scan(
         .find(|c| c.chain_id == chain_id)
         .ok_or_else(|| AppError::NotFound(format!("chain {chain_id}")))?;
 
-    let latest = chain::block_number(&ch.rpc_url).await?;
+    let candidates = chain::rpc_candidates(chain_id, &ch.rpc_url);
+    if candidates.is_empty() {
+        return Err(AppError::Rpc("no RPC endpoint configured".into()));
+    }
+    let latest = chain::block_number_chain(chain_id, &ch.rpc_url).await?;
     let from_block = if window_blocks == 0 {
         0
     } else {
@@ -812,10 +831,6 @@ pub async fn scan(
     };
 
     let mut warnings: Vec<String> = Vec::new();
-    let mut target_set: HashSet<String> = HashSet::new();
-    for t in &targets {
-        target_set.insert(t.address.to_lowercase());
-    }
     let or_list = serde_json::Value::Array(
         targets
             .iter()
@@ -836,8 +851,8 @@ pub async fn scan(
     let tick_in: &(dyn Fn(u64, u64) + Sync) = &|done: u64, _total: u64| {
         on_progress("transfers", done, prog_total)
     };
-    let logs_in = chain::get_logs_adaptive(
-        &ch.rpc_url,
+    let logs_in = chain::get_logs_adaptive_candidates(
+        &candidates,
         from_block,
         latest,
         Some(&contract),
@@ -852,8 +867,8 @@ pub async fn scan(
     let tick_out: &(dyn Fn(u64, u64) + Sync) = &|done: u64, _total: u64| {
         on_progress("transfers", total_blocks + done, prog_total)
     };
-    let logs_out = chain::get_logs_adaptive(
-        &ch.rpc_url,
+    let logs_out = chain::get_logs_adaptive_candidates(
+        &candidates,
         from_block,
         latest,
         Some(&contract),
@@ -891,24 +906,14 @@ pub async fn scan(
             .then(a.log_index.cmp(&b.log_index))
     });
 
-    // counts per tx for bundle splitting
-    let mut acq: HashMap<String, u64> = HashMap::new();
-    let mut outc: HashMap<String, u64> = HashMap::new();
     let mut involved: Vec<String> = Vec::new();
     let mut tx_seen: HashSet<String> = HashSet::new();
     for e in &events {
         if tx_seen.insert(e.tx_hash.clone()) {
             involved.push(e.tx_hash.clone());
         }
-        if target_set.contains(&e.to.to_lowercase()) {
-            *acq.entry(e.tx_hash.clone()).or_default() += 1;
-        }
-        if target_set.contains(&e.from.to_lowercase()) {
-            *outc.entry(e.tx_hash.clone()).or_default() += 1;
-        }
     }
 
-    // ── Phase 2: txs (value + gas + OrderFulfilled from receipt) ──
     let mut txs: HashMap<String, TxMeta> = HashMap::new();
     let mut tx_missing = 0usize;
     let tx_total = involved.len();
@@ -924,9 +929,16 @@ pub async fn scan(
     let mut done = 0usize;
     while i < involved.len() || !set.is_empty() {
         while i < involved.len() && set.len() < TX_CONCURRENCY {
-            let rpc = ch.rpc_url.clone();
+            let endpoints = candidates.clone();
             let h = involved[i].clone();
-            set.spawn(async move { fetch_tx_meta(&rpc, &h).await });
+            set.spawn(async move {
+                for rpc in endpoints {
+                    if let Some(result) = fetch_tx_meta(&rpc, &h).await {
+                        return Some(result);
+                    }
+                }
+                None
+            });
             i += 1;
         }
         match set.join_next().await {
@@ -953,11 +965,15 @@ pub async fn scan(
     let mut balances: HashMap<String, u64> = HashMap::new();
     let mut balance_fail = 0usize;
     for (i, t) in targets.iter().enumerate() {
-        match eligibility::erc721_balance_of(&ch.rpc_url, &contract, &t.address).await {
-            Ok(b) => {
-                balances.insert(t.address.to_lowercase(), b);
+        let address = t.address.to_lowercase();
+        for rpc in &candidates {
+            if let Ok(b) = eligibility::erc721_balance_of(rpc, &contract, &t.address).await {
+                balances.insert(address.clone(), b);
+                break;
             }
-            Err(_) => balance_fail += 1,
+        }
+        if !balances.contains_key(&address) {
+            balance_fail += 1;
         }
         on_progress("balances", i as u64 + 1, targets.len() as u64);
     }
@@ -977,7 +993,7 @@ pub async fn scan(
             .filter(|e| e.to.to_lowercase() == lc || e.from.to_lowercase() == lc)
             .cloned()
             .collect();
-        let acc = account_wallet(&lc, &mine, &txs, &acq, &outc, &contract);
+        let acc = account_wallet(&lc, &mine, &txs, &contract);
         for s in &acc.sales {
             let entry = window_sales.entry(s.token.clone()).or_insert_with(|| s.clone());
             if (s.block, s.log_index) > (entry.block, entry.log_index) {
@@ -1012,7 +1028,7 @@ pub async fn scan(
     }
     on_progress("floor", 1, 3);
     if floor_wei.is_none() {
-        match seaport_window_floor(&ch.rpc_url, &contract, from_block, latest).await {
+        match seaport_window_floor(&candidates, &contract, from_block, latest).await {
             Ok(Some(p)) => {
                 floor_wei = Some(p);
                 floor_source = Some("seaport-sales".into());
@@ -1318,13 +1334,8 @@ mod tests {
             ev(SELLER, W, "2", "0xt2", 20, 0),
             ev(W, SELLER, "1", "0xt3", 30, 0),
         ];
-        let mut acq = HashMap::new();
-        acq.insert("0xt1".to_string(), 1u64);
-        acq.insert("0xt2".to_string(), 1u64);
-        let mut outc = HashMap::new();
-        outc.insert("0xt3".to_string(), 1u64);
 
-        let acc = account_wallet(W, &events, &txs, &acq, &outc, CONTRACT);
+        let acc = account_wallet(W, &events, &txs, CONTRACT);
         assert_eq!(acc.minted, 1);
         assert_eq!(acc.bought, 1);
         assert_eq!(acc.sold, 1);
@@ -1398,13 +1409,8 @@ mod tests {
             ev(SELLER, W, "2", "0xt2", 20, 0),
             ev(W, SELLER, "2", "0xt3", 30, 0),
         ];
-        let mut acq = HashMap::new();
-        acq.insert("0xt1".to_string(), 1);
-        acq.insert("0xt2".to_string(), 1);
-        let mut outc = HashMap::new();
-        outc.insert("0xt3".to_string(), 1);
 
-        let acc = account_wallet(W, &events, &txs, &acq, &outc, CONTRACT);
+        let acc = account_wallet(W, &events, &txs, CONTRACT);
         assert_eq!(acc.minted, 1);
         assert_eq!(acc.transfer_in, 1);
         assert_eq!(acc.unpriced_sales, 1);
@@ -1434,9 +1440,7 @@ mod tests {
             ev(SELLER, W, "2", "0xt2", 20, 0),
             ev(W, SELLER, "1", "0xt3", 30, 0),
         ];
-        let acq: HashMap<String, u64> = HashMap::new();
-        let outc: HashMap<String, u64> = HashMap::new();
-        let acc = account_wallet(W, &events, &txs, &acq, &outc, CONTRACT);
+        let acc = account_wallet(W, &events, &txs, CONTRACT);
         // balance says 3 but window only covers 1 held token → 2 out-of-window
         let t = Target {
             wallet_id: Some(1),
@@ -1490,6 +1494,29 @@ mod tests {
     }
 
     #[test]
+    fn independent_orders_and_missing_basis_are_accounted_per_order() {
+        let events = vec![ev(SELLER, W, "1", "sweep", 1, 0), ev(SELLER, W, "2", "sweep", 1, 1)];
+        let txs = HashMap::from([("sweep".to_string(), TxMeta {
+            from: W.into(), value: eth(5), gas_cost: U256::ZERO,
+            orders: vec![order(Some(eth(2)), "1"), order(Some(eth(3)), "2")],
+        })]);
+        let buyer = account_wallet(W, &events, &txs, CONTRACT);
+        assert_eq!(buyer.spent, eth(5));
+        let seller = account_wallet(SELLER, &events, &txs, CONTRACT);
+        assert_eq!(seller.sales[0].price, eth(2));
+        assert_eq!(seller.sales[1].price, eth(3));
+        assert!(seller.basis_unknown);
+    }
+
+    #[tokio::test]
+    async fn excessive_fees_are_rejected_before_fetching() {
+        for fee in [10000, u64::MAX] {
+            assert!(matches!(scan(CONTRACT, 1, vec![], 0, fee, &|_,_,_| {}).await,
+                Err(AppError::Invalid(_))));
+        }
+    }
+
+    #[test]
     fn bundle_split_divides_cost() {
         // two NFTs received in one tx → cost split by acq count
         let mut txs = HashMap::new();
@@ -1505,11 +1532,10 @@ mod tests {
         let events = vec![
             ev(SELLER, W, "5", "0xt1", 10, 0),
             ev(SELLER, W, "6", "0xt1", 10, 1),
+            ev(W, W, "7", "0xt1", 10, 2),
+            ev(ZERO_ADDR, SELLER, "8", "0xt1", 10, 3),
         ];
-        let mut acq = HashMap::new();
-        acq.insert("0xt1".to_string(), 2);
-        let outc: HashMap<String, u64> = HashMap::new();
-        let acc = account_wallet(W, &events, &txs, &acq, &outc, CONTRACT);
+        let acc = account_wallet(W, &events, &txs, CONTRACT);
         assert_eq!(acc.bought, 2);
         assert_eq!(acc.spent, eth(1)); // 0.5 + 0.5
     }

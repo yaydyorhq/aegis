@@ -476,6 +476,9 @@ pub struct PlannedInstantSale {
     pub protocol_address: String,
     pub offerer: String,
     pub conduit_key: String,
+    pub fulfiller_conduit_key: String,
+    #[serde(skip)]
+    approved_operator: Option<String>,
     pub salt: String,
     pub currency: String,
     pub currency_symbol: String,
@@ -628,6 +631,8 @@ pub fn plan_offer_ladder(
             protocol_address: offer.protocol_address.clone(),
             offerer: offer.offerer.clone(),
             conduit_key: offer.conduit_key.clone(),
+            fulfiller_conduit_key: String::new(),
+            approved_operator: None,
             salt: offer.salt.clone(),
             currency: offer.currency.clone(),
             currency_symbol: offer.currency_symbol.clone(),
@@ -643,6 +648,18 @@ pub fn plan_offer_ladder(
     }
 
     (sales, skipped)
+}
+
+fn controller_from_information(data: &str) -> AppResult<String> {
+    // information() returns (string, bytes32, address). The third ABI word
+    // holds the controller, while the first is an offset to the version.
+    if data.len() < 192 || !data.bytes().all(|b| b.is_ascii_hexdigit())
+        || !data[128..152].bytes().all(|b| b == b'0')
+        || data[152..192].bytes().all(|b| b == b'0')
+    {
+        return Err(malformed("invalid Seaport information() controller"));
+    }
+    Ok(format!("0x{}", data[152..192].to_ascii_lowercase()))
 }
 
 pub(crate) async fn resolve_conduit_operator_chain(
@@ -661,8 +678,10 @@ pub(crate) async fn resolve_conduit_operator_chain(
     if key == ZERO_BYTES32 {
         return Ok(protocol_clean);
     }
-    // conduitController() selector = keccak256("conduitController()")[..4]
-    let ctrl_sel = hex::encode(&keccak256(b"conduitController()")[..4]);
+    if key != seaport::OPENSEA_CONDUIT_KEY {
+        return Err(malformed("unsupported NFT approval conduit"));
+    }
+    let ctrl_sel = hex::encode(&keccak256(b"information()")[..4]);
     let call_ctrl = json!({
         "to": protocol_clean,
         "data": format!("0x{ctrl_sel}"),
@@ -679,10 +698,7 @@ pub(crate) async fn resolve_conduit_operator_chain(
         .and_then(Value::as_str)
         .unwrap_or("0x")
         .trim_start_matches("0x");
-    if ctrl_hex.len() < 64 {
-        return Err(malformed("Seaport conduitController() returned empty data"));
-    }
-    let controller = format!("0x{}", ctrl_hex[24..64].to_ascii_lowercase());
+    let controller = controller_from_information(ctrl_hex)?;
 
     // getConduit(bytes32) selector = keccak256("getConduit(bytes32)")[..4]
     let get_sel = hex::encode(&keccak256(b"getConduit(bytes32)")[..4]);
@@ -702,16 +718,19 @@ pub(crate) async fn resolve_conduit_operator_chain(
         .and_then(Value::as_str)
         .unwrap_or("0x")
         .trim_start_matches("0x");
-    if cond_hex.len() < 128 {
+    if cond_hex.len() != 128 || !cond_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(malformed(
-            "ConduitController.getConduit() returned short data",
+            "ConduitController.getConduit() returned invalid data",
         ));
     }
     let conduit = format!("0x{}", cond_hex[24..64].to_ascii_lowercase());
-    let exists = u8::from_str_radix(&cond_hex[126..128], 16).unwrap_or(0) != 0;
-    if !exists || conduit == "0x0000000000000000000000000000000000000000" {
+    if conduit != seaport::OPENSEA_CONDUIT_ADDRESS
+        || !cond_hex[..24].bytes().all(|b| b == b'0')
+        || !cond_hex[64..127].bytes().all(|b| b == b'0')
+        || !cond_hex.ends_with('1')
+    {
         return Err(malformed(format!(
-            "Seaport conduit {key} does not exist on chain"
+            "Seaport conduit {key} did not resolve to the expected OpenSea operator"
         )));
     }
     Ok(conduit)
@@ -744,10 +763,14 @@ async fn is_approved_for_all_chain(
         .and_then(Value::as_str)
         .unwrap_or("0x")
         .trim_start_matches("0x");
-    if hex.len() < 64 {
+    if hex.len() != 64 || !hex.bytes().take(63).all(|b| b == b'0') {
         return Err(malformed("isApprovedForAll returned malformed data"));
     }
-    Ok(hex[..64].ends_with('1'))
+    match hex.as_bytes()[63] {
+        b'0' => Ok(false),
+        b'1' => Ok(true),
+        _ => Err(malformed("invalid isApprovedForAll boolean")),
+    }
 }
 
 pub fn encode_set_approval_for_all(operator: &str, approved: bool) -> AppResult<String> {
@@ -873,7 +896,57 @@ fn parse_collection_info(slug: &str, value: &Value) -> AppResult<CollectionListi
     })
 }
 
-pub async fn prepare(item_ids: Vec<i64>, min_price: Option<String>) -> AppResult<InstantSellPlan> {
+async fn fetch_fulfillment(client: &OpenSeaClient, sale: &PlannedInstantSale) -> AppResult<Value> {
+    let req_body = json!({
+        "offer": {
+            "hash": sale.offer_hash,
+            "chain": sale.chain,
+            "protocol_address": sale.protocol_address,
+        },
+        "fulfiller": {
+            "address": sale.address,
+        },
+        "consideration": {
+            "asset_contract_address": sale.contract,
+            "token_id": sale.token_id,
+        },
+        "units_to_fill": "1",
+        "include_optional_creator_fees": false,
+    });
+
+    client.rest_post_json("/offers/fulfillment_data", &req_body).await
+}
+
+fn seller_key(payload: &Value) -> AppResult<String> {
+    let raw = payload.pointer("/fulfillment_data/transaction/input_data/fulfillerConduitKey")
+        .and_then(Value::as_str)
+        .ok_or_else(|| malformed("missing fulfillerConduitKey"))?;
+    let key = normalize_bytes32(raw, "fulfillerConduitKey")?;
+    if key != ZERO_BYTES32 && key != seaport::OPENSEA_CONDUIT_KEY {
+        return Err(malformed("unsupported seller conduit"));
+    }
+    Ok(key)
+}
+
+fn pin_preview(sale: &PlannedInstantSale, preview: &[PlannedInstantSale]) -> AppResult<String> {
+    let prior = preview.iter().find(|p| p.item_id == sale.item_id)
+        .ok_or_else(|| malformed("sale was not previewed; refresh offers"))?;
+    if prior.chain_id != sale.chain_id || prior.wallet_id != sale.wallet_id
+        || prior.contract != sale.contract || prior.token_id != sale.token_id
+        || prior.protocol_address != sale.protocol_address
+        || prior.currency != sale.currency || prior.currency_decimals != sale.currency_decimals
+        || parse_u256_str(&sale.net_wei, "net")? < parse_u256_str(&prior.net_wei, "preview net")?
+    {
+        return Err(malformed("sale terms changed; refresh offers"));
+    }
+    Ok(prior.fulfiller_conduit_key.clone())
+}
+
+pub async fn prepare(
+    item_ids: Vec<i64>,
+    min_price: Option<String>,
+    preview: Option<&[PlannedInstantSale]>,
+) -> AppResult<InstantSellPlan> {
     if !crate::vault::is_unlocked()? {
         return Err(AppError::VaultLocked);
     }
@@ -918,12 +991,20 @@ pub async fn prepare(item_ids: Vec<i64>, min_price: Option<String>) -> AppResult
 
     let raw_offers = fetch_collection_offers(&client, &resolved.slug).await?;
     let now_sec = chrono::Utc::now().timestamp();
-    let offers = select_single_currency(
-        assemble_offer_book(&raw_offers, &resolved.slug, &collection.chain, &contract, now_sec),
-        &collection.currency.address,
-    );
-
+    let mut offers = assemble_offer_book(&raw_offers, &resolved.slug, &collection.chain, &contract, now_sec);
+    if let Some(previous) = preview {
+        let expected = previous.first().ok_or_else(|| malformed("preview the sale first"))?;
+        offers.retain(|o| o.currency == expected.currency && o.currency_decimals == expected.currency_decimals);
+        if offers.is_empty() {
+            return Err(malformed("previewed offer currency unavailable; refresh offers"));
+        }
+    } else {
+        offers = select_single_currency(offers, &collection.currency.address);
+    }
     if let Some(first) = offers.first() {
+        if offers.iter().any(|o| o.currency_decimals != first.currency_decimals) {
+            return Err(malformed("inconsistent offer currency decimals"));
+        }
         collection.currency.address = first.currency.clone();
         collection.currency.symbol = first.currency_symbol.clone();
         collection.currency.decimals = first.currency_decimals;
@@ -953,7 +1034,7 @@ pub async fn prepare(item_ids: Vec<i64>, min_price: Option<String>) -> AppResult
         });
     }
 
-    let (sales, skipped) = plan_offer_ladder(holdings, &offers, min_price_wei);
+    let (mut sales, skipped) = plan_offer_ladder(holdings, &offers, min_price_wei);
 
     // Check conduit operator approvals per (wallet, conduit_key, protocol_address)
     let chains = chain::list_chains()?;
@@ -966,11 +1047,17 @@ pub async fn prepare(item_ids: Vec<i64>, min_price: Option<String>) -> AppResult
     // Approval is per (wallet, NFT contract, operator): one conduit can serve
     // several collections, and setApprovalForAll on one contract says nothing
     // about another.
-    let mut checked_wallets: HashSet<(i64, String, String)> = HashSet::new();
+    let mut checked_wallets: HashMap<(i64, String, String), bool> = HashMap::new();
     let mut approvals = Vec::new();
 
-    for sale in &sales {
-        let op_key = (sale.protocol_address.clone(), sale.conduit_key.clone());
+    for sale in &mut sales {
+        // The buyer's order conduit only moves their payment. Discover the
+        // seller route at preview and pin it for approval and execution.
+        sale.fulfiller_conduit_key = match preview {
+            Some(previous) => pin_preview(sale, previous)?,
+            None => seller_key(&fetch_fulfillment(&client, sale).await?)?,
+        };
+        let op_key = (sale.protocol_address.clone(), sale.fulfiller_conduit_key.clone());
         let operator = if let Some(op) = operator_cache.get(&op_key) {
             op.clone()
         } else {
@@ -978,13 +1065,15 @@ pub async fn prepare(item_ids: Vec<i64>, min_price: Option<String>) -> AppResult
                 chain_id,
                 &chain_row.rpc_url,
                 &sale.protocol_address,
-                &sale.conduit_key,
+                &sale.fulfiller_conduit_key,
             )
             .await?;
             operator_cache.insert(op_key, op.clone());
             op
         };
-        if !checked_wallets.insert((sale.wallet_id, sale.contract.clone(), operator.clone())) {
+        let approval_key = (sale.wallet_id, sale.contract.clone(), operator.clone());
+        if let Some(&approved) = checked_wallets.get(&approval_key) {
+            sale.approved_operator = approved.then_some(operator);
             continue;
         }
         let approved = is_approved_for_all_chain(
@@ -995,7 +1084,10 @@ pub async fn prepare(item_ids: Vec<i64>, min_price: Option<String>) -> AppResult
             &operator,
         )
         .await?;
-        if !approved {
+        checked_wallets.insert(approval_key, approved);
+        if approved {
+            sale.approved_operator = Some(operator);
+        } else {
             approvals.push(PlannedApproval {
                 wallet_id: sale.wallet_id,
                 address: sale.address.clone(),
@@ -1042,8 +1134,9 @@ pub async fn prepare(item_ids: Vec<i64>, min_price: Option<String>) -> AppResult
 pub async fn enqueue_approvals(
     item_ids: Vec<i64>,
     min_price: Option<String>,
+    preview: &[PlannedInstantSale],
 ) -> AppResult<Vec<MintTaskRow>> {
-    let plan = prepare(item_ids, min_price).await?;
+    let plan = prepare(item_ids, min_price, Some(preview)).await?;
     let mut out = Vec::new();
     for approval in &plan.approvals {
         let args = EnqueueArgs {
@@ -1502,20 +1595,16 @@ pub fn build_fulfillment_calldata(
         criteria_proof.push(b);
     }
 
-    let fulfiller_conduit_key = normalize_bytes32(
-        input
-            .get("fulfillerConduitKey")
-            .and_then(Value::as_str)
-            .unwrap_or(ZERO_BYTES32),
-        "fulfillerConduitKey",
-    )?;
-    if fulfiller_conduit_key != ZERO_BYTES32
-        && fulfiller_conduit_key != sale.conduit_key
-        && !fulfiller_conduit_key.eq_ignore_ascii_case(seaport::OPENSEA_CONDUIT_KEY)
+    let fulfiller_conduit_key = seller_key(payload)?;
+    let operator = if fulfiller_conduit_key == ZERO_BYTES32 {
+        sale.protocol_address.as_str()
+    } else {
+        seaport::OPENSEA_CONDUIT_ADDRESS
+    };
+    if sale.fulfiller_conduit_key != fulfiller_conduit_key
+        || sale.approved_operator.as_deref() != Some(operator)
     {
-        return Err(malformed(
-            "fulfillment fulfillerConduitKey does not match offer or canonical OpenSea conduit",
-        ));
+        return Err(malformed("seller operator changed or not approved; refresh offers"));
     }
     let recipient = normalize_address(
         input
@@ -1595,8 +1684,9 @@ pub async fn submit(
     item_ids: Vec<i64>,
     min_price: Option<String>,
     rpc_endpoints: Option<Vec<String>>,
+    preview: &[PlannedInstantSale],
 ) -> AppResult<InstantSellSubmitResult> {
-    let plan = prepare(item_ids, min_price).await?;
+    let plan = prepare(item_ids, min_price, Some(preview)).await?;
     if !plan.approvals.is_empty() {
         return Err(malformed(
             "approve the collection operator first before executing instant sell",
@@ -1607,35 +1697,15 @@ pub async fn submit(
     }
 
     let client = OpenSeaClient::new()?;
-    let now_sec = chrono::Utc::now().timestamp();
     let mut results = Vec::with_capacity(plan.sales.len());
     let mut tasks = Vec::new();
     let mut queued = 0usize;
     let mut failed = 0usize;
 
     for sale in &plan.sales {
-        let req_body = json!({
-            "offer": {
-                "hash": sale.offer_hash,
-                "chain": sale.chain,
-                "protocol_address": sale.protocol_address,
-            },
-            "fulfiller": {
-                "address": sale.address,
-            },
-            "consideration": {
-                "asset_contract_address": sale.contract,
-                "token_id": sale.token_id,
-            },
-            "units_to_fill": "1",
-            "include_optional_creator_fees": false,
-        });
-
         let outcome: AppResult<MintTaskRow> = async {
-            let resp = client
-                .rest_post_json("/offers/fulfillment_data", &req_body)
-                .await?;
-            let calldata = build_fulfillment_calldata(&resp, sale, now_sec)?;
+            let resp = fetch_fulfillment(&client, sale).await?;
+            let calldata = build_fulfillment_calldata(&resp, sale, chrono::Utc::now().timestamp())?;
             let args = EnqueueArgs {
                 wallet_id: sale.wallet_id,
                 chain_id: sale.chain_id,
@@ -1712,6 +1782,24 @@ mod tests {
     const BUYER: &str = "0x2222222222222222222222222222222222222222";
     const FEE_RECIPIENT: &str = "0x3333333333333333333333333333333333333333";
     const SELLER: &str = "0x4444444444444444444444444444444444444444";
+
+    #[test]
+    fn reads_controller_from_third_information_word() {
+        let address = "12".repeat(20);
+        let data = format!("{:064x}{:064x}{address:0>64}", 96, 45);
+        assert_eq!(controller_from_information(&data).unwrap(), format!("0x{address}"));
+        assert!(controller_from_information(&data[..128]).is_err());
+        assert!(controller_from_information(&"0".repeat(192)).is_err());
+    }
+
+    #[tokio::test]
+    async fn rejects_unknown_conduit_before_rpc() {
+        let key = format!("0x{}", "11".repeat(32));
+        let err = resolve_conduit_operator_chain(1, "", seaport::SEAPORT_V16_ADDRESS, &key)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("unsupported NFT approval conduit"));
+    }
 
     fn sample_offer_json(hash_byte: &str, gross: &str, fee: &str, qty: u64) -> Value {
         let hash = format!("0x{}", hash_byte.repeat(64));
@@ -2008,7 +2096,10 @@ mod tests {
             &book,
             U256::ZERO,
         );
-        let sale = &sales[0];
+        let mut verified = sales[0].clone();
+        verified.fulfiller_conduit_key = ZERO_BYTES32.into();
+        verified.approved_operator = Some(SEAPORT_V16_ADDRESS.into());
+        let sale = &verified;
 
         let fulfillment_payload = json!({
             "fulfillment_data": {
@@ -2043,6 +2134,32 @@ mod tests {
         let cd = build_fulfillment_calldata(&fulfillment_payload, sale, 1000).unwrap();
         assert!(cd.starts_with("0xe7acab24"));
         assert!(cd.ends_with("deadbeef"));
+
+        let prior = std::slice::from_ref(sale);
+        assert_eq!(pin_preview(sale, prior).unwrap(), ZERO_BYTES32);
+        let mut changed = sale.clone();
+        changed.currency = NFT.into();
+        assert!(pin_preview(&changed, prior).is_err());
+        changed = sale.clone();
+        changed.currency_decimals = 6;
+        assert!(pin_preview(&changed, prior).is_err());
+        changed = sale.clone();
+        changed.net_wei = "1".into();
+        assert!(pin_preview(&changed, prior).is_err());
+
+        // UI round-trips must never carry proof of an operator approval.
+        let preview: PlannedInstantSale =
+            serde_json::from_value(serde_json::to_value(sale).unwrap()).unwrap();
+        assert!(build_fulfillment_calldata(&fulfillment_payload, &preview, 1000).is_err());
+        let mut proxy = fulfillment_payload.clone();
+        proxy["fulfillment_data"]["transaction"]["input_data"]["fulfillerConduitKey"] =
+            json!(seaport::OPENSEA_CONDUIT_KEY);
+        assert!(build_fulfillment_calldata(&proxy, sale, 1000).is_err());
+        let mut via_proxy = sale.clone();
+        via_proxy.fulfiller_conduit_key = seaport::OPENSEA_CONDUIT_KEY.into();
+        assert!(build_fulfillment_calldata(&proxy, &via_proxy, 1000).is_err());
+        via_proxy.approved_operator = Some(seaport::OPENSEA_CONDUIT_ADDRESS.into());
+        assert!(build_fulfillment_calldata(&proxy, &via_proxy, 1000).is_ok());
 
         // Reject future startTime
         let mut future_start = fulfillment_payload.clone();

@@ -4,24 +4,31 @@ use crate::mint::{sign_eip1559, SignParams};
 use crate::wallet_store;
 use alloy::primitives::U256;
 use serde::Serialize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::HashSet;
+use std::sync::Mutex;
 
-static FUND_RUNNING: AtomicBool = AtomicBool::new(false);
+static RUNNERS: once_cell::sync::Lazy<Mutex<HashSet<i64>>> =
+    once_cell::sync::Lazy::new(|| Mutex::new(HashSet::new()));
+static ADMISSION: Mutex<()> = Mutex::new(());
+static SIGNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Clear `FUND_RUNNING` when the owning runner exits (success or panic).
-struct RunGuard;
+// One runner per job. This ownership marker never locks another job out of polling.
+struct RunGuard(i64);
+
 impl Drop for RunGuard {
     fn drop(&mut self) {
-        FUND_RUNNING.store(false, Ordering::SeqCst);
+        RUNNERS.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
     }
 }
 
-fn try_claim_runner() -> Option<RunGuard> {
-    FUND_RUNNING
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .ok()
-        .map(|_| RunGuard)
+fn try_claim_runner(id: i64) -> Option<RunGuard> {
+    let mut runners = RUNNERS.lock().unwrap_or_else(|e| e.into_inner());
+    if runners.insert(id) { Some(RunGuard(id)) } else { None }
 }
+
+const ACTIVE: &str = "status = 'running' OR (status = 'stopped' AND EXISTS(
+    SELECT 1 FROM fund_txs t WHERE t.job_id = fund_jobs.id
+    AND t.status IN ('signing','broadcasting','confirming')))";
 
 #[derive(Serialize, Clone)]
 pub struct FundJobRow {
@@ -264,7 +271,8 @@ pub fn list_job_txs(job_id: i64) -> AppResult<Vec<FundTxRow>> {
 pub fn active_job() -> AppResult<Option<FundJobRow>> {
     crate::db::with_conn(|conn| {
         let sql = format!(
-            "SELECT {JOB_COLS} FROM fund_jobs WHERE status = 'running' ORDER BY id DESC LIMIT 1"
+            "SELECT {JOB_COLS} FROM fund_jobs WHERE {ACTIVE}
+             ORDER BY (status = 'running') DESC, id DESC LIMIT 1"
         );
         let mut stmt = conn.prepare(&sql)?;
         let mut rows = stmt.query_map([], map_job)?;
@@ -385,6 +393,7 @@ pub fn create_job(a: FundStartArgs) -> AppResult<FundJobRow> {
         .map_err(|_| AppError::Other("serialize peers".into()))?;
 
     let job_id = crate::db::with_conn(|conn| {
+        let conn = conn.unchecked_transaction()?;
         conn.execute(
             "INSERT INTO fund_jobs(
                 mode, amount_mode, asset, chain_id, amount_wei,
@@ -403,29 +412,29 @@ pub fn create_job(a: FundStartArgs) -> AppResult<FundJobRow> {
                 now,
             ],
         )?;
-        Ok(conn.last_insert_rowid())
-    })?;
-
-    let anchor = wallet_store::get_wallet(a.anchor_wallet_id)?;
-    let kind = if is_disperse { "disperse" } else { "consolidate" };
-    // Fixed amounts are known up front so the progress table can show them
-    // before broadcast; target amounts are filled in when the runner calculates.
-    let initial_amount = if a.amount_mode == "fixed" {
-        a.amount_wei.trim()
-    } else {
-        "0"
-    };
-    for (i, peer_id) in a.peer_wallet_ids.iter().enumerate() {
-        let peer = wallet_store::get_wallet(*peer_id)?;
-        let (from, to) = if is_disperse {
-            (anchor.address.clone(), peer.address.clone())
-        } else {
-            (peer.address.clone(), anchor.address.clone())
+        let job_id = conn.last_insert_rowid();
+        let address = |id: i64| {
+            conn.query_row("SELECT address FROM wallets WHERE id=?1", [id], |r| r.get::<_, String>(0))
         };
-        let seq = i as i64 + 1;
-        // disperse: anchor sends → anchor signs; consolidate: peer sends → peer signs
-        let signer_wallet_id = if is_disperse { a.anchor_wallet_id } else { *peer_id };
-        crate::db::with_conn(|conn| {
+        let anchor = address(a.anchor_wallet_id)?;
+        let kind = if is_disperse { "disperse" } else { "consolidate" };
+        // Fixed amounts are known up front so the progress table can show them
+        // before broadcast; target amounts are filled in when the runner calculates.
+        let initial_amount = if a.amount_mode == "fixed" {
+            a.amount_wei.trim()
+        } else {
+            "0"
+        };
+        for (i, peer_id) in a.peer_wallet_ids.iter().enumerate() {
+            let peer = address(*peer_id)?;
+            let (from, to) = if is_disperse {
+                (&anchor, &peer)
+            } else {
+                (&peer, &anchor)
+            };
+            let seq = i as i64 + 1;
+            // disperse: anchor sends → anchor signs; consolidate: peer sends → peer signs
+            let signer_wallet_id = if is_disperse { a.anchor_wallet_id } else { *peer_id };
             conn.execute(
                 "INSERT INTO fund_txs(
                     job_id, seq, kind, wallet_id, from_address, to_address,
@@ -442,9 +451,10 @@ pub fn create_job(a: FundStartArgs) -> AppResult<FundJobRow> {
                     now
                 ],
             )?;
-            Ok(())
-        })?;
-    }
+        }
+        conn.commit()?;
+        Ok(job_id)
+    })?;
 
     wallet_store::log_activity(
         "fund.start",
@@ -462,47 +472,58 @@ pub fn create_job(a: FundStartArgs) -> AppResult<FundJobRow> {
     get_job(job_id)
 }
 
-/// Create + spawn background runner. Called from the async Tauri command.
-/// Claims the single-runner slot *before* create_job so two rapid starts
-/// cannot both insert a job while only one runner ever exists.
-pub fn start(a: FundStartArgs) -> AppResult<FundJobRow> {
-    let guard = try_claim_runner().ok_or_else(|| {
-        AppError::Other("a fund job is already running — stop it first".into())
-    })?;
-    let job = create_job(a)?;
-    tokio::spawn(async move {
-        let _guard = guard;
-        if let Err(e) = run_job_loop(job.id).await {
-            wallet_store::log_activity(
-                "fund.error",
-                &format!("Fund job #{job_id} runner error: {e}", job_id = job.id),
-                None,
-                false,
-            );
+fn runner_error(id: i64, error: &AppError) {
+    let msg = chain::redact_urls_in(&format!("Fund job #{id} runner error: {error}"));
+    crate::logging::error("fund", &msg);
+    wallet_store::log_activity("fund.error", &msg, None, false);
+}
+
+fn spawn_runner(guard: RunGuard) {
+    tauri::async_runtime::spawn(async move {
+        let id = guard.0;
+        loop {
+            match run_job_loop(id).await {
+                Ok(()) | Err(AppError::NotFound(_)) => break,
+                Err(e) => {
+                    runner_error(id, &e);
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                }
+            }
         }
+        drop(guard);
     });
+}
+
+/// Serialize admission of new jobs while stopped jobs settle independently.
+pub fn start(a: FundStartArgs) -> AppResult<FundJobRow> {
+    let _admission = ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
+    if active_job()?.is_some_and(|job| job.status == "running") {
+        return Err(AppError::Other("a fund job is already running — stop it first".into()));
+    }
+    let job = create_job(a)?;
+    if let Some(guard) = try_claim_runner(job.id) {
+        spawn_runner(guard);
+    }
     Ok(job)
 }
 
 pub fn stop_job(job_id: i64) -> AppResult<FundJobRow> {
-    let job = get_job(job_id)?;
-    if job.status != "running" {
-        return Err(AppError::Invalid(format!(
-            "job {} is not running",
-            job_id
-        )));
-    }
-    let now = crate::db::now_ms();
     crate::db::with_conn(|conn| {
-        conn.execute(
+        let tx = conn.unchecked_transaction()?;
+        let now = crate::db::now_ms();
+        if tx.execute(
+            "UPDATE fund_jobs SET status = 'stopped', updated_at = ?1
+             WHERE id = ?2 AND status = 'running'",
+            rusqlite::params![now, job_id],
+        )? != 1 {
+            return Err(AppError::Invalid(format!("job {job_id} is not running")));
+        }
+        tx.execute(
             "UPDATE fund_txs SET status = 'skipped', error = 'stopped by user', updated_at = ?1
-             WHERE job_id = ?2 AND status = 'pending'",
+             WHERE job_id = ?2 AND status = 'pending' AND tx_hash IS NULL",
             rusqlite::params![now, job_id],
         )?;
-        conn.execute(
-            "UPDATE fund_jobs SET status = 'stopped', updated_at = ?1 WHERE id = ?2",
-            rusqlite::params![now, job_id],
-        )?;
+        tx.commit()?;
         Ok(())
     })?;
     refresh_counts(job_id);
@@ -515,63 +536,107 @@ pub fn stop_job(job_id: i64) -> AppResult<FundJobRow> {
     get_job(job_id)
 }
 
-/// Startup recovery: interrupted signing rows fail closed (no double-send);
-/// jobs still marked running get their runner respawned to finish pending
-/// work / re-poll broadcasts. Spawn is skipped outside a Tokio runtime
-/// (unit tests) — the SQL recovery still runs.
-pub fn recover_stale() {
-    let _ = crate::db::with_conn(|conn| {
-        conn.execute(
-            "UPDATE fund_txs SET status = 'failed', error = 'interrupted by restart', updated_at = ?1
-             WHERE status = 'signing'",
-            [crate::db::now_ms()],
-        )?;
-        Ok(())
-    });
-    let running: Vec<i64> = crate::db::with_conn(|conn| {
-        let mut stmt = conn.prepare("SELECT id FROM fund_jobs WHERE status = 'running'")?;
+fn recoverable_jobs() -> AppResult<Vec<i64>> {
+    crate::db::with_conn(|conn| {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id FROM fund_jobs WHERE {ACTIVE}
+             ORDER BY EXISTS(SELECT 1 FROM fund_txs t WHERE t.job_id=fund_jobs.id
+                 AND t.tx_hash IS NOT NULL AND t.status IN ('signing','broadcasting','confirming')) DESC, id"
+        ))?;
         let rows = stmt.query_map([], |r| r.get(0))?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     })
-    .unwrap_or_default();
-    if tokio::runtime::Handle::try_current().is_err() {
-        return; // no runtime (sync unit tests)
-    }
-    // Run recovered jobs one at a time under a single claim.
-    if running.is_empty() {
-        return;
-    }
-    tokio::spawn(async move {
-        for id in running {
-            let Some(_guard) = try_claim_runner() else {
-                break;
-            };
-            if let Err(e) = run_job_loop(id).await {
-                crate::logging::error(
-                    "fund",
-                    &format!("Fund job #{id} recover runner error: {e}"),
-                );
-                wallet_store::log_activity(
-                    "fund.error",
-                    &format!("Fund job #{id} recover runner error: {e}"),
-                    None,
-                    false,
-                );
-            }
+}
+
+pub fn recover_stale() {
+    let _admission = ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
+    let jobs = match recoverable_jobs() {
+        Ok(ids) => ids,
+        Err(e) => {
+            crate::logging::error("fund", &chain::redact_urls_in(&format!("Fund recovery: {e}")));
+            return;
         }
-    });
+    };
+    for id in jobs {
+        let Some(guard) = try_claim_runner(id) else { continue };
+        let result = crate::db::with_conn(|conn| {
+            conn.execute(
+                "UPDATE fund_txs SET status = CASE WHEN tx_hash IS NULL THEN 'failed' ELSE 'confirming' END,
+                        error = 'interrupted by restart', updated_at = ?1
+                 WHERE job_id = ?2 AND status = 'signing'",
+                rusqlite::params![crate::db::now_ms(), id],
+            )?;
+            Ok(())
+        });
+        if let Err(e) = result {
+            runner_error(id, &e);
+            continue;
+        }
+        refresh_counts(id);
+        if !cfg!(test) {
+            spawn_runner(guard);
+        }
+    }
+}
+
+async fn check_chain(rpc: &str, expected: i64) -> AppResult<()> {
+    let actual = chain::eth_chain_id(rpc).await?;
+    if actual != expected {
+        return Err(AppError::Rpc(format!("expected chain {expected}, got {actual}")));
+    }
+    Ok(())
+}
+
+fn parse_native_balance(value: &str) -> AppResult<U256> {
+    let digits = value.strip_prefix("0x")
+        .filter(|s| (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| AppError::Rpc("malformed native balance".into()))?;
+    U256::from_str_radix(digits, 16).map_err(|_| AppError::Rpc("bad native balance".into()))
+}
+
+async fn native_balance(rpc: &str, address: &str) -> AppResult<U256> {
+    parse_native_balance(&chain::native_balance(rpc, address).await?)
+}
+
+async fn balances(
+    rpc: &str, asset: &str, sender: &str, recipient: &str, top_up: bool,
+) -> AppResult<(U256, U256, U256)> {
+    let native = native_balance(rpc, sender).await?;
+    let source = if asset == "native" {
+        native
+    } else {
+        erc20::balance_of(rpc, asset, sender).await?
+    };
+    let destination = if !top_up {
+        U256::ZERO // Ignored by fixed transfers and consolidation.
+    } else if asset == "native" {
+        native_balance(rpc, recipient).await?
+    } else {
+        erc20::balance_of(rpc, asset, recipient).await?
+    };
+    Ok((native, source, destination))
 }
 
 async fn process_one_tx(tx: &FundTxRow, job: &FundJobRow) -> AppResult<()> {
-    // Claim
+    // Polling needs neither a signer nor the global signing lock.
+    if let Some(hash) = tx.tx_hash.as_deref() {
+        return poll_receipt(tx.id, hash, job.chain_id).await;
+    }
+    if tx.status != "pending" {
+        return Err(AppError::Other("in-flight transfer missing its hash".into()));
+    }
+    if job.status != "running" || !crate::vault::is_unlocked()? {
+        return Ok(());
+    }
+    let _signing = SIGNING.lock().await;
+    if !crate::vault::is_unlocked()? {
+        return Ok(());
+    }
     let claimed = crate::db::with_conn(|conn| {
         let n = conn.execute(
-            "UPDATE fund_txs SET status = 'signing', updated_at = ?1
-             WHERE id = ?2 AND status IN ('pending','broadcasting','confirming')",
+            "UPDATE fund_txs SET status='signing', updated_at=?1
+             WHERE id=?2 AND status='pending' AND tx_hash IS NULL
+               AND EXISTS(SELECT 1 FROM fund_jobs WHERE id=fund_txs.job_id AND status='running')",
             rusqlite::params![crate::db::now_ms(), tx.id],
         )?;
         Ok(n > 0)
@@ -591,11 +656,6 @@ async fn process_one_tx(tx: &FundTxRow, job: &FundJobRow) -> AppResult<()> {
             false,
         );
     };
-
-    // Resume path: already have a hash — just poll the receipt.
-    if let Some(hash) = tx.tx_hash.clone() {
-        return poll_receipt(tx.id, &hash, job.chain_id).await;
-    }
 
     let chains = chain::list_chains()?;
     let chain_row = chains
@@ -625,31 +685,11 @@ async fn process_one_tx(tx: &FundTxRow, job: &FundJobRow) -> AppResult<()> {
         }
     };
 
-    // Balances
-    let sender_native = match chain::native_balance(&primary, &tx.from_address).await {
-        Ok(hex) => parse_u256(&hex).unwrap_or(U256::ZERO),
-        Err(e) => {
-            fail(format!("native balance: {e}"));
-            return Ok(());
-        }
-    };
-    let (sender_token_bal, dest_token_bal) = if is_native {
-        // Disperse-target math needs the destination's real native balance.
-        let dest_native =
-            match chain::native_balance(&primary, &tx.to_address).await {
-                Ok(hex) => parse_u256(&hex).unwrap_or(U256::ZERO),
-                Err(_) => U256::ZERO,
-            };
-        (sender_native, dest_native)
-    } else {
-        let sb = erc20::balance_of(&primary, &job.asset, &tx.from_address)
-            .await
-            .unwrap_or(U256::ZERO);
-        let db_ = erc20::balance_of(&primary, &job.asset, &tx.to_address)
-            .await
-            .unwrap_or(U256::ZERO);
-        (sb, db_)
-    };
+    check_chain(&primary, job.chain_id).await?;
+    let (sender_native, sender_token_bal, dest_token_bal) = balances(
+        &primary, &job.asset, &tx.from_address, &tx.to_address,
+        job.mode == "disperse" && job.amount_mode == "target",
+    ).await?;
 
     // Build tx payload for estimate
     let native_value_u128 = |v: U256| -> AppResult<u128> {
@@ -846,27 +886,20 @@ async fn process_one_tx(tx: &FundTxRow, job: &FundJobRow) -> AppResult<()> {
         }
     };
 
-    let local_hash = {
-        let raw = match hex::decode(signed.trim_start_matches("0x")) {
-            Ok(r) => r,
-            Err(_) => {
-                crate::nonce::release(tx.wallet_id, job.chain_id, nonce);
-                fail("internal: signed tx not hex".into());
-                return Ok(());
-            }
-        };
-        format!("0x{}", hex::encode(alloy::primitives::keccak256(&raw)))
+    let local_hash = match chain::signed_tx_hash(&signed) {
+        Ok(hash) => hash,
+        Err(e) => {
+            crate::nonce::release(tx.wallet_id, job.chain_id, nonce);
+            return Err(e);
+        }
     };
-    set_tx_status(tx.id, "broadcasting", Some(&local_hash), None, Some(&send_amount.to_string()));
-    // Remember the reserved nonce so the receipt poll can hand it back when
-    // the tx proves to be a phantom (stamped pre-send, never accepted).
-    let _ = crate::db::with_conn(|conn| {
-        conn.execute(
-            "UPDATE fund_txs SET tx_nonce=?1 WHERE id=?2",
-            rusqlite::params![nonce as i64, tx.id],
-        )?;
-        Ok(())
-    });
+    if let Err(e) = crate::db::with_conn(|conn| {
+        persist_broadcast(conn, tx.id, &local_hash, nonce, &send_amount.to_string())
+    }) {
+        crate::nonce::release(tx.wallet_id, job.chain_id, nonce);
+        fail(format!("broadcast cancelled before send: {e}"));
+        return Ok(());
+    }
 
     match chain::send_raw_transaction(&primary, &signed).await {
         Ok(hash) => {
@@ -877,10 +910,11 @@ async fn process_one_tx(tx: &FundTxRow, job: &FundJobRow) -> AppResult<()> {
                 None,
                 true,
             );
-            poll_receipt(tx.id, &hash, job.chain_id).await
+            Ok(()) // Next iteration polls without holding SIGNING.
         }
         Err(e) => {
-            if crate::mint::is_transient_err(&format!("send: {e}")) {
+            let e = chain::redact_urls_in(&e.to_string());
+            if !definite_rejection(&e) {
                 // A timeout or 429 does not prove the node dropped it — it may
                 // already hold the tx. Poll the local hash; re-signing here is
                 // what would send the amount twice.
@@ -898,7 +932,7 @@ async fn process_one_tx(tx: &FundTxRow, job: &FundJobRow) -> AppResult<()> {
                     None,
                     true,
                 );
-                return poll_receipt(tx.id, &local_hash, job.chain_id).await;
+                return Ok(());
             }
             // Definite rejection: this nonce never entered a mempool.
             crate::nonce::release(tx.wallet_id, job.chain_id, nonce);
@@ -920,6 +954,37 @@ async fn process_one_tx(tx: &FundTxRow, job: &FundJobRow) -> AppResult<()> {
             Ok(())
         }
     }
+}
+
+// Lost replies, malformed replies and nonce conflicts can follow acceptance
+// of an earlier submission. Only release immediately on a clear rejection.
+fn definite_rejection(message: &str) -> bool {
+    let msg = message.to_ascii_lowercase();
+    [
+        "insufficient funds",
+        "intrinsic gas too low",
+        "exceeds block gas limit",
+        "max fee per gas less than block base fee",
+        "invalid sender",
+        "invalid signature",
+        "execution reverted",
+    ].iter().any(|reason| msg.contains(*reason))
+}
+
+fn persist_broadcast(
+    conn: &rusqlite::Connection, id: i64, hash: &str, nonce: u64, amount: &str,
+) -> AppResult<()> {
+    let changed = conn.execute(
+        "UPDATE fund_txs SET status='broadcasting', tx_hash=?1, tx_nonce=?2,
+            amount_wei=?3, updated_at=?4, error=NULL
+         WHERE id=?5 AND status='signing' AND tx_hash IS NULL
+           AND EXISTS(SELECT 1 FROM fund_jobs WHERE id=fund_txs.job_id AND status='running')",
+        rusqlite::params![hash, nonce, amount, crate::db::now_ms(), id],
+    )?;
+    if changed != 1 {
+        return Err(AppError::Other("fund transfer no longer eligible for broadcast".into()));
+    }
+    Ok(())
 }
 
 /// Receipt polling budget per tx: 2s apart, so ~5 minutes total. The counter
@@ -951,42 +1016,53 @@ pub(crate) fn release_fund_tx_nonce(tx_id: i64) {
     }
 }
 
-/// True when at least one right-chain endpoint still knows `hash` — receipt
-/// mined or sitting in a mempool. Drives both the fast phantom check (~10s)
-/// and the over-budget "keep watching" decision (double-send guard).
-async fn tx_known_anywhere(hash: &str, chain_id: i64, endpoints: &[String]) -> bool {
-    const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
-    for url in endpoints {
-        let cid = match tokio::time::timeout(PROBE_TIMEOUT, chain::eth_chain_id(url)).await {
-            Ok(Ok(cid)) => Some(cid),
-            _ => None,
-        };
-        let Some(cid) = cid else { continue };
-        if cid != chain_id {
-            continue;
-        }
-        let receipt =
-            match tokio::time::timeout(PROBE_TIMEOUT, chain::get_receipt(url, hash)).await {
-                Ok(Ok(r)) => r,
-                _ => None,
-            };
-        if receipt.is_some() {
-            return true;
-        }
-        let known = match tokio::time::timeout(
-            PROBE_TIMEOUT,
-            chain::rpc_call(url, "eth_getTransactionByHash", serde_json::json!([hash])),
-        )
-        .await
-        {
-            Ok(Ok(v)) => v.get("result").map(|r| !r.is_null()).unwrap_or(false),
-            _ => false,
-        };
-        if known {
-            return true;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Probe {
+    Absent,
+    Unknown,
+    Known,
+}
+
+impl Probe {
+    fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Known, _) | (_, Self::Known) => Self::Known,
+            (Self::Absent, Self::Absent) => Self::Absent,
+            _ => Self::Unknown,
         }
     }
-    false
+}
+
+async fn probe_endpoint(url: &str, hash: &str, chain_id: i64) -> AppResult<Probe> {
+    check_chain(url, chain_id).await?;
+    if chain::get_receipt(url, hash).await?.is_some() {
+        return Ok(Probe::Known);
+    }
+    let response = chain::rpc_call(url, "eth_getTransactionByHash", serde_json::json!([hash])).await?;
+    Ok(match response.get("result") {
+        Some(serde_json::Value::Null) => Probe::Absent,
+        Some(v) if v.get("hash").and_then(|h| h.as_str())
+            .is_some_and(|h| h.eq_ignore_ascii_case(hash)) => Probe::Known,
+        _ => Probe::Unknown,
+    })
+}
+
+async fn tx_known_anywhere(hash: &str, chain_id: i64, endpoints: &[String]) -> Probe {
+    let mut verdict = if endpoints.is_empty() { Probe::Unknown } else { Probe::Absent };
+    for url in endpoints {
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(18),
+            probe_endpoint(url, hash, chain_id),
+        ).await;
+        verdict = verdict.combine(match result {
+            Ok(Ok(value)) => value,
+            _ => Probe::Unknown,
+        });
+        if verdict == Probe::Known {
+            break;
+        }
+    }
+    verdict
 }
 
 async fn poll_receipt(tx_id: i64, hash: &str, chain_id: i64) -> AppResult<()> {
@@ -994,8 +1070,7 @@ async fn poll_receipt(tx_id: i64, hash: &str, chain_id: i64) -> AppResult<()> {
     let chain_row = match chains.into_iter().find(|c| c.chain_id == chain_id) {
         Some(c) => c,
         None => {
-            set_tx_status(tx_id, "failed", Some(hash), Some("chain missing"), None);
-            return Ok(());
+            return Err(AppError::NotFound(format!("chain {chain_id}")));
         }
     };
     set_tx_status(tx_id, "confirming", Some(hash), None, None);
@@ -1011,9 +1086,6 @@ async fn poll_receipt(tx_id: i64, hash: &str, chain_id: i64) -> AppResult<()> {
         Ok(n)
     })
     .unwrap_or(0);
-    // Rows resumed mid-budget (crash recovery) skip the fast phantom check —
-    // their true age is unknown; the over-budget adjudication still applies.
-    let mut phantom_checked = attempts >= 5;
     let mut cycle = 0usize;
     let mut consecutive_errs = 0u32;
     loop {
@@ -1023,7 +1095,7 @@ async fn poll_receipt(tx_id: i64, hash: &str, chain_id: i64) -> AppResult<()> {
             // mis-described as "still in mempool". Then the mempool probe: a
             // tx still known to some node must NOT be marked failed — the
             // natural next step ("run the job again") would send the amount
-            // twice. Only a tx absent from every endpoint is provably dead.
+            // twice. Require explicit absence from every endpoint.
             let mut verdict: Option<bool> = None;
             for url in &endpoints {
                 if let Ok(Some(receipt)) = chain::get_receipt(url, hash).await {
@@ -1055,7 +1127,7 @@ async fn poll_receipt(tx_id: i64, hash: &str, chain_id: i64) -> AppResult<()> {
                 );
                 return Ok(());
             }
-            if tx_known_anywhere(hash, chain_id, &endpoints).await {
+            if tx_known_anywhere(hash, chain_id, &endpoints).await != Probe::Absent {
                 let _ = crate::db::with_conn(|conn| {
                     conn.execute(
                         "UPDATE fund_txs SET poll_attempts=0, updated_at=?1 WHERE id=?2",
@@ -1065,17 +1137,20 @@ async fn poll_receipt(tx_id: i64, hash: &str, chain_id: i64) -> AppResult<()> {
                 });
                 crate::logging::warn(
                     "fund",
-                    &format!("Fund tx #{tx_id}: over budget but {hash} is still in a mempool — watching"),
+                    &format!("Fund tx #{tx_id}: {hash} pending or unverified — watching"),
                 );
                 set_tx_status(
                     tx_id,
                     "confirming",
                     Some(hash),
-                    Some("still in mempool after ~5m — keeping watch; re-running the job now would double-send"),
+                    Some("pending or unverified after ~5m — watching for receipt"),
                     None,
                 );
                 return Ok(());
             }
+            // Wait out propagation delays and require explicit null responses
+            // from every configured endpoint before returning a reservation.
+            release_fund_tx_nonce(tx_id);
             crate::logging::warn(
                 "fund",
                 &format!("Fund tx #{tx_id}: gave up polling {hash} after {attempts} attempts — absent everywhere"),
@@ -1100,31 +1175,8 @@ async fn poll_receipt(tx_id: i64, hash: &str, chain_id: i64) -> AppResult<()> {
         });
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 
-        // Fast phantom check (~10s in): the hash was stamped pre-send, so a
-        // tx unknown to every node was never accepted (crash before send, or
-        // every endpoint rejected). Fail now and free the nonce instead of
-        // burning the whole 5-minute budget.
-        if !phantom_checked && attempts >= 5 {
-            phantom_checked = true;
-            if !tx_known_anywhere(hash, chain_id, &endpoints).await {
-                release_fund_tx_nonce(tx_id);
-                crate::logging::warn(
-                    "fund",
-                    &format!("Fund tx #{tx_id}: phantom {hash} — never accepted"),
-                );
-                set_tx_status(
-                    tx_id,
-                    "failed",
-                    Some(hash),
-                    Some("tx unknown to every endpoint ~10s after broadcast — the send was never accepted; safe to re-run the job"),
-                    None,
-                );
-                return Ok(());
-            }
-        }
-
         let mut answered = false;
-        for k in 0..endpoints.len().max(1) {
+        for k in 0..endpoints.len() {
             let url = &endpoints[(cycle + k) % endpoints.len().max(1)];
             match chain::get_receipt(url, hash).await {
                 Ok(Some(receipt)) => {
@@ -1189,49 +1241,64 @@ async fn poll_receipt(tx_id: i64, hash: &str, chain_id: i64) -> AppResult<()> {
     }
 }
 
-/// Sequential runner body: finish confirming/pending rows in order.
-/// Caller must already hold the `FUND_RUNNING` claim (RunGuard).
+fn next_transfer<'a>(status: &str, txs: &'a [FundTxRow]) -> Option<&'a FundTxRow> {
+    let live = txs.iter().find(|t| matches!(t.status.as_str(), "broadcasting" | "confirming"));
+    match status {
+        "running" => live.or_else(|| txs.iter().find(|t| t.status == "pending")),
+        "stopped" => live,
+        _ => None,
+    }
+}
+
+fn record_tx_error(tx: &FundTxRow, error: &AppError) -> AppResult<()> {
+    let msg = chain::redact_urls_in(&format!("Fund tx #{} error: {error}", tx.id));
+    crate::logging::error("fund", &msg);
+    // The pre-send snapshot may be stale. Decide from the persisted hash in
+    // the same write, and never overwrite a concurrent stop or settlement.
+    crate::db::with_conn(|conn| {
+        conn.execute(
+            "UPDATE fund_txs SET status=CASE WHEN tx_hash IS NOT NULL OR ?1 THEN 'confirming'
+                ELSE 'failed' END, error=?2, updated_at=?3
+             WHERE id=?4 AND status IN ('pending','signing','broadcasting','confirming')",
+            rusqlite::params![tx.tx_hash.is_some(), msg, crate::db::now_ms(), tx.id],
+        )?;
+        Ok(())
+    })?;
+    refresh_counts(tx.job_id);
+    Ok(())
+}
+
 async fn run_job_loop(job_id: i64) -> AppResult<()> {
     loop {
-        let job = match get_job(job_id) {
-            Ok(j) if j.status == "running" => j,
-            Ok(_) => return Ok(()),
-            Err(e) => return Err(e),
-        };
+        let job = get_job(job_id)?;
         let txs = list_job_txs(job_id)?;
-        // Resume broadcasts first, then pending, in seq order.
-        let next = txs
-            .iter()
-            .find(|t| matches!(t.status.as_str(), "broadcasting" | "confirming"))
-            .or_else(|| txs.iter().find(|t| t.status == "pending"));
-        let Some(tx) = next.cloned() else {
-            let _ = crate::db::with_conn(|conn| {
-                conn.execute(
-                    "UPDATE fund_jobs SET status = 'done', updated_at = ?1 WHERE id = ?2 AND status = 'running'",
-                    rusqlite::params![crate::db::now_ms(), job_id],
-                )?;
-                Ok(())
-            });
+        let Some(tx) = next_transfer(&job.status, &txs) else {
+            if job.status == "running" {
+                let finished = crate::db::with_conn(|conn| {
+                    Ok(conn.execute(
+                        "UPDATE fund_jobs SET status='done', updated_at=?1 WHERE id=?2 AND status='running'",
+                        rusqlite::params![crate::db::now_ms(), job_id],
+                    )? == 1)
+                })?;
+                if finished {
+                    wallet_store::log_activity(
+                        "fund.done", &format!("Fund job #{job_id} finished"), None, true,
+                    );
+                }
+            }
             refresh_counts(job_id);
-            wallet_store::log_activity(
-                "fund.done",
-                &format!("Fund job #{job_id} finished"),
-                None,
-                true,
-            );
             return Ok(());
         };
-        // Throttle: public RPCs rate-limit rapid sequential calls.
-        tokio::time::sleep(std::time::Duration::from_millis(1_000)).await;
-        if let Err(e) = process_one_tx(&tx, &job).await {
-            crate::logging::error("fund", &format!("Fund tx #{} error: {e}", tx.id));
-            set_tx_status(tx.id, "failed", None, Some(&e.to_string()), None);
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        if let Err(e) = process_one_tx(tx, &job).await {
+            record_tx_error(tx, &e)?;
         }
     }
 }
 
 async fn token_meta(rpc: &str, token: &str) -> AppResult<(u8, String)> {
-    let d = erc20::decimals(rpc, token).await.unwrap_or(18);
+    // Never guess a transfer's scale when decimals() is unavailable.
+    let d = erc20::decimals(rpc, token).await?;
     let s = erc20::symbol(rpc, token).await.unwrap_or_else(|_| "TOKEN".into());
     Ok((d, s))
 }
@@ -1256,6 +1323,7 @@ pub async fn asset_meta(chain_id: i64, asset: &str) -> AppResult<(u8, String)> {
         .into_iter()
         .next()
         .unwrap_or_else(|| row.rpc_url.clone());
+    check_chain(&primary, chain_id).await?;
     token_meta(&primary, asset).await
 }
 
@@ -1271,6 +1339,7 @@ pub async fn preview(a: FundStartArgs) -> AppResult<FundPreview> {
         .into_iter()
         .next()
         .unwrap_or_else(|| chain_row.rpc_url.clone());
+    check_chain(&primary, a.chain_id).await?;
     let is_native = a.asset.trim() == "native";
     let (decimals, symbol) = if is_native {
         (18u8, chain_row.symbol.clone())
@@ -1307,27 +1376,10 @@ pub async fn preview(a: FundStartArgs) -> AppResult<FundPreview> {
             )
         };
 
-        let sender_native = chain::native_balance(&primary, &sender_addr)
-            .await
-            .ok()
-            .and_then(|h| parse_u256(&h).ok())
-            .unwrap_or(U256::ZERO);
-        let (sender_token_bal, dest_token_bal) = if is_native {
-            let dest_native = chain::native_balance(&primary, &dest_addr)
-                .await
-                .ok()
-                .and_then(|h| parse_u256(&h).ok())
-                .unwrap_or(U256::ZERO);
-            (sender_native, dest_native)
-        } else {
-            let sb = erc20::balance_of(&primary, a.asset.trim(), &sender_addr)
-                .await
-                .unwrap_or(U256::ZERO);
-            let dbal = erc20::balance_of(&primary, a.asset.trim(), &dest_addr)
-                .await
-                .unwrap_or(U256::ZERO);
-            (sb, dbal)
-        };
+        let (sender_native, sender_token_bal, dest_token_bal) = balances(
+            &primary, a.asset.trim(), &sender_addr, &dest_addr,
+            is_disperse && a.amount_mode == "target",
+        ).await?;
 
         let res = calc_send_wei(
             &a.amount_mode,
@@ -1377,11 +1429,7 @@ pub async fn preview(a: FundStartArgs) -> AppResult<FundPreview> {
     }
     if is_disperse && is_native {
         let need = total + gas_cost * U256::from(a.peer_wallet_ids.len() as u64);
-        let anchor_bal = chain::native_balance(&primary, &anchor.address)
-            .await
-            .ok()
-            .and_then(|h| parse_u256(&h).ok())
-            .unwrap_or(U256::ZERO);
+        let anchor_bal = native_balance(&primary, &anchor.address).await?;
         if anchor_bal < need {
             warnings.push("source balance may not cover total + gas".into());
         }
@@ -1450,6 +1498,54 @@ mod tests {
                 .expect("wallet")
                 .id,
         }
+    }
+
+    #[test]
+    fn malformed_native_balance_is_not_zero() {
+        for value in ["", "0x", "123", "0xgg", "0x0x0", "0x1_2"] {
+            assert!(parse_native_balance(value).is_err());
+        }
+        assert_eq!(parse_native_balance("0x0").unwrap(), U256::ZERO);
+    }
+
+    #[test]
+    fn ambiguous_send_keeps_nonce_reserved() {
+        for error in [
+            "error sending request", "HTTP 500", "already known", "nonce too low",
+            "missing tx hash", "ambiguous broadcast: RPC transaction hash mismatch",
+        ] {
+            assert!(!definite_rejection(error));
+        }
+        assert!(definite_rejection("RPC: insufficient funds"));
+    }
+
+    #[test]
+    fn incomplete_probes_never_establish_absence() {
+        use Probe::*;
+        assert_eq!(Absent.combine(Absent), Absent);
+        assert_eq!(Absent.combine(Unknown).combine(Absent), Unknown);
+        assert_eq!(Unknown.combine(Known), Known);
+        assert_eq!(Known.combine(Unknown), Known);
+    }
+
+    #[test]
+    fn broadcast_requires_single_live_claim_and_persists_nonce_with_hash() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE fund_jobs(id, status);
+             CREATE TABLE fund_txs(id, job_id, status, tx_hash, tx_nonce, amount_wei, updated_at, error);
+             INSERT INTO fund_jobs VALUES(1,'stopped');
+             INSERT INTO fund_txs(id,job_id,status) VALUES(2,1,'signing');",
+        ).unwrap();
+        assert!(persist_broadcast(&conn, 2, "first", 3, "50").is_err());
+        conn.execute("UPDATE fund_jobs SET status='running'", []).unwrap();
+        persist_broadcast(&conn, 2, "first", 3, "50").unwrap();
+        assert!(persist_broadcast(&conn, 2, "second", 4, "100").is_err());
+        let saved: bool = conn.query_row(
+            "SELECT status='broadcasting' AND tx_hash='first' AND tx_nonce=3 AND amount_wei='50'
+             FROM fund_txs", [], |r| r.get(0),
+        ).unwrap();
+        assert!(saved);
     }
 
     #[test]
@@ -1817,6 +1913,107 @@ mod tests {
         assert_eq!(txs[0].wallet_id, peer, "peer signs the consolidate send");
     }
 
+    fn recovery_fixture() -> FundStartArgs {
+        FundStartArgs {
+            mode: "disperse".into(),
+            amount_mode: "fixed".into(),
+            asset: "native".into(),
+            chain_id: 8453,
+            amount_wei: "1".into(),
+            anchor_wallet_id: ensure_wallet("fund-recovery-a"),
+            peer_wallet_ids: vec![ensure_wallet("fund-recovery-b"), ensure_wallet("fund-recovery-c")],
+        }
+    }
+
+    #[test]
+    fn stopped_job_settles_without_restarting_pending_transfers() {
+        let _serial = serial_guard();
+        fresh_db("settle");
+        ensure_unlocked();
+        let pending = create_job(recovery_fixture()).unwrap();
+        let settling = create_job(recovery_fixture()).unwrap();
+        let rows = list_job_txs(settling.id).unwrap();
+        let live = rows[1].id;
+        set_tx_status(live, "broadcasting", Some("0xabc"), None, None);
+        let stopped = stop_job(settling.id).unwrap();
+        let rows = list_job_txs(settling.id).unwrap();
+        assert_eq!(rows[0].status, "skipped");
+        assert!(next_transfer("stopped", &list_job_txs(pending.id).unwrap()).is_none());
+        assert_eq!(next_transfer(&stopped.status, &rows).unwrap().id, live);
+        assert_eq!(recoverable_jobs().unwrap(), vec![settling.id, pending.id]);
+        assert_eq!(active_job().unwrap().unwrap().id, pending.id);
+        assert!(start(recovery_fixture()).is_err());
+        stop_job(pending.id).unwrap();
+        assert_eq!(active_job().unwrap().unwrap().id, settling.id);
+
+        // A missing chain fails before any network I/O. Receipt lookup must
+        // still run while another job owns the signing mutex.
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let mut missing = stopped;
+        missing.chain_id = -1;
+        let err = rt.block_on(async {
+            let _signer = SIGNING.lock().await;
+            tokio::time::timeout(std::time::Duration::from_secs(1), process_one_tx(&rows[1], &missing))
+                .await.unwrap().unwrap_err()
+        });
+        assert!(matches!(err, AppError::NotFound(_)));
+        record_tx_error(&rows[1], &err).unwrap();
+        let resumed = list_job_txs(settling.id).unwrap();
+        assert_eq!(next_transfer("stopped", &resumed).unwrap().status, "confirming");
+        set_tx_status(live, "confirmed", None, None, None);
+        rt.block_on(run_job_loop(settling.id)).unwrap();
+        let finished = get_job(settling.id).unwrap();
+        assert_eq!(finished.status, "stopped");
+        assert_eq!(finished.success_count, 1);
+        assert!(recoverable_jobs().unwrap().is_empty());
+        assert!(active_job().unwrap().is_none());
+    }
+
+    #[test]
+    fn runner_guards_exclude_duplicates_without_blocking_other_jobs() {
+        let first = try_claim_runner(-1).unwrap();
+        assert!(try_claim_runner(-1).is_none());
+        let second = try_claim_runner(-2).unwrap();
+        assert!(try_claim_runner(-1).is_none());
+        drop(first);
+        assert!(try_claim_runner(-1).is_some());
+        assert!(try_claim_runner(-2).is_none());
+        drop(second);
+    }
+
+    #[test]
+    fn error_after_hash_persistence_keeps_polling_and_redacts_credentials() {
+        let _serial = serial_guard();
+        fresh_db("latehash");
+        ensure_unlocked();
+        let job = create_job(recovery_fixture()).unwrap();
+        let snapshot = list_job_txs(job.id).unwrap();
+        set_tx_status(snapshot[0].id, "signing", None, None, None);
+        crate::db::with_conn(|conn| persist_broadcast(conn, snapshot[0].id, "0xabc", 7, "1")).unwrap();
+        let err = AppError::Rpc("timeout https://user:maskedpass@rpc.invalid/pathkey?q=querykey".into());
+        record_tx_error(&snapshot[0], &err).unwrap();
+        record_tx_error(&snapshot[1], &err).unwrap();
+        let rows = list_job_txs(job.id).unwrap();
+        assert_eq!(rows[0].tx_hash.as_deref(), Some("0xabc"));
+        assert_eq!(rows[0].status, "confirming");
+        assert_eq!(rows[1].status, "failed");
+        runner_error(job.id, &err);
+        let activity: String = crate::db::with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT summary FROM activity WHERE kind='fund.error' ORDER BY id DESC LIMIT 1",
+                [], |r| r.get(0),
+            )?)
+        }).unwrap();
+        for msg in [rows[0].error.as_deref().unwrap(), rows[1].error.as_deref().unwrap(), &activity] {
+            assert!(msg.contains("https://rpc.invalid/..."));
+            assert!(!msg.contains("maskedpass") && !msg.contains("pathkey") && !msg.contains("querykey"));
+        }
+        set_tx_status(snapshot[0].id, "confirmed", None, None, None);
+        record_tx_error(&snapshot[0], &err).unwrap();
+        assert_eq!(list_job_txs(job.id).unwrap()[0].status, "confirmed");
+        stop_job(job.id).unwrap();
+    }
+
     #[test]
     fn recover_marks_signing_failed() {
         let _serial = serial_guard();
@@ -1847,6 +2044,11 @@ mod tests {
         let after = list_job_txs(job.id).unwrap().remove(0);
         assert_eq!(after.status, "failed");
         assert!(after.error.as_deref().unwrap().contains("interrupted"));
+        set_tx_status(tx.id, "signing", Some("0xabc"), None, None);
+        recover_stale();
+        let resumed = list_job_txs(job.id).unwrap().remove(0);
+        assert_eq!(resumed.status, "confirming");
+        assert_eq!(resumed.tx_hash.as_deref(), Some("0xabc"));
         // runner respawn may flip job — force-stop leftover running jobs for hygiene
         let _ = crate::db::with_conn(|conn| {
             conn.execute("UPDATE fund_jobs SET status = 'done'", [])?;

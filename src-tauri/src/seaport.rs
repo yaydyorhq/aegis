@@ -17,7 +17,6 @@ pub const SEAPORT_V16_ADDRESS: &str = "0x0000000000000068f116a894984e2db1123eb39
 pub const SEAPORT_V15_ADDRESS: &str = "0x00000000000000adc04c56bf30ac9d3c0aaf14dc";
 pub const OPENSEA_CONDUIT_KEY: &str =
     "0x0000007b02230091a7ed01230072f7006a004d60a8d4e71d599b8104250f0000";
-#[cfg(test)]
 pub const OPENSEA_CONDUIT_ADDRESS: &str = "0x1e0049783f008a0085193e00003d00cd54003c71";
 
 /// Canonical Seaport exchange deployments (v1.6 and v1.5) shared across EVM

@@ -95,12 +95,21 @@ CREATE TABLE IF NOT EXISTS mint_tasks(
   mode TEXT NOT NULL DEFAULT 'execute',
   poll_attempts INTEGER NOT NULL DEFAULT 0,
   auto_retries INTEGER NOT NULL DEFAULT 0,
+  war_rearms INTEGER NOT NULL DEFAULT 0,
   opensea_ref TEXT,
   prev_tx_hash TEXT,
   bump_count INTEGER NOT NULL DEFAULT 0,
   tx_nonce INTEGER,
   retry_until INTEGER,
   kind TEXT NOT NULL DEFAULT 'mint'
+);
+
+-- Every candidate for the current nonce, including a replacement whose
+-- broadcast acknowledgement was lost. Reset when a fresh attempt signs.
+CREATE TABLE IF NOT EXISTS mint_tx_hashes(
+  task_id INTEGER NOT NULL REFERENCES mint_tasks(id) ON DELETE CASCADE,
+  tx_hash TEXT NOT NULL,
+  PRIMARY KEY (task_id, tx_hash)
 );
 
 CREATE TABLE IF NOT EXISTS eligibility_checks(

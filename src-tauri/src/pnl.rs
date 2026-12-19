@@ -94,34 +94,49 @@ fn is_address(s: &str) -> bool {
     s.len() == 42 && s.starts_with("0x") && s[2..].chars().all(|c| c.is_ascii_hexdigit())
 }
 
+fn trusted_explorer(url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(url) else { return false };
+    if url.scheme() != "https" || url.port().is_some() || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let host = url.host_str().unwrap_or_default();
+    let domain = host.strip_prefix("api.").unwrap_or(host);
+    matches!(domain, "etherscan.io" | "basescan.org" | "bscscan.com" | "arbiscan.io"
+        | "polygonscan.com" | "optimistic.etherscan.io" | "sepolia.etherscan.io"
+        | "apescan.io" | "lineascan.build")
+}
+
+fn activity(flow: &FlowAccum) -> U256 {
+    flow.inflow.saturating_add(flow.outflow)
+}
+
 async fn explorer_api(
     explorer: &str,
     query: &str,
 ) -> AppResult<serde_json::Value> {
     let base = explorer.trim_end_matches('/');
     let mut url = format!("{base}/api?{query}");
-    // Etherscan-family explorers rate-limit unkeyed requests hard; attach the
-    // stored key (API Settings, provider "etherscan") when one exists. Non-
-    // etherscan explorers (Blockscout) ignore the extra param. Only URL-safe
-    // key characters are kept so a pasted key cannot inject query params.
-    if let Some(key) = crate::commands::api_keys::lookup("etherscan") {
-        let safe: String = key.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-        if !safe.is_empty() {
-            url.push_str(&format!("&apikey={safe}"));
+    if trusted_explorer(&url) {
+        if let Some(key) = crate::commands::api_keys::lookup("etherscan") {
+            let safe: String = key.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+            if !safe.is_empty() {
+                url.push_str(&format!("&apikey={safe}"));
+            }
         }
     }
     let client = reqwest::Client::builder()
+        .redirect(crate::commands::api_keys::credential_redirects())
         .timeout(std::time::Duration::from_secs(12))
         .build()
-        .map_err(|e| AppError::Rpc(format!("http client: {e}")))?;
+        .map_err(|e| AppError::Rpc(crate::chain::redact_urls_in(&format!("http client: {e}"))))?;
     let v: serde_json::Value = client
         .get(&url)
         .send()
         .await
-        .map_err(|e| AppError::Rpc(format!("explorer: {e}")))?
+        .map_err(|e| AppError::Rpc(crate::chain::redact_urls_in(&format!("explorer: {e}"))))?
         .json()
         .await
-        .map_err(|e| AppError::Rpc(format!("explorer json: {e}")))?;
+        .map_err(|e| AppError::Rpc(crate::chain::redact_urls_in(&format!("explorer json: {e}"))))?;
     // etherscan-style error payload: result is a string message
     if v.get("status").and_then(|s| s.as_str()) == Some("0") {
         if let Some(msg) = v.get("message").and_then(|m| m.as_str()) {
@@ -265,7 +280,7 @@ async fn tokens_from_logs(
     let mut ordered: Vec<(&String, &FlowAccum)> = flows.iter().collect();
     // most active contracts first, cap to bound RPC cost
     ordered.sort_by(|a, b| {
-        let act = |f: &FlowAccum| f.inflow + f.outflow;
+        let act = activity;
         act(b.1).cmp(&act(a.1))
     });
     ordered.truncate(MAX_TOKENS);
@@ -599,7 +614,7 @@ pub fn last_scan(wallet_id: i64) -> AppResult<Option<PnlLastScan>> {
     crate::db::with_conn(|conn| {
         let mut stmt = conn.prepare(
             "SELECT wallet_id, chain_id, payload, status, scanned_at
-             FROM pnl_scans WHERE wallet_id = ?1 ORDER BY scanned_at DESC LIMIT 1",
+             FROM pnl_scans WHERE wallet_id = ?1 ORDER BY scanned_at DESC, id DESC LIMIT 1",
         )?;
         let mut rows = stmt.query([wallet_id])?;
         if let Some(row) = rows.next()? {
@@ -626,13 +641,17 @@ pub struct PnlHistoryRow {
     pub summary: serde_json::Value,
 }
 
+fn history_limit(limit: u64) -> i64 {
+    limit.clamp(1, 2_000) as i64
+}
+
 pub fn history(wallet_id: i64, limit: u64) -> AppResult<Vec<PnlHistoryRow>> {
     crate::db::with_conn(|conn| {
         let mut stmt = conn.prepare(
             "SELECT id, wallet_id, chain_id, payload, status, scanned_at
-             FROM pnl_scans WHERE wallet_id = ?1 ORDER BY scanned_at DESC LIMIT ?2",
+             FROM pnl_scans WHERE wallet_id = ?1 ORDER BY scanned_at DESC, id DESC LIMIT ?2",
         )?;
-        let rows = stmt.query_map(rusqlite::params![wallet_id, limit as i64], |r| {
+        let rows = stmt.query_map(rusqlite::params![wallet_id, history_limit(limit)], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, i64>(1)?,
@@ -662,6 +681,24 @@ pub fn history(wallet_id: i64, limit: u64) -> AppResult<Vec<PnlHistoryRow>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explorer_key_is_scoped_to_https_allowlist() {
+        assert!(trusted_explorer("https://api.etherscan.io/api"));
+        assert!(trusted_explorer("https://basescan.org"));
+        for url in ["https://blockscout.com", "http://etherscan.io", "https://etherscan.io:9000",
+            "https://etherscan.io.evil.invalid", "https://etherscan.io@evil.invalid"] {
+            assert!(!trusted_explorer(url));
+        }
+        assert_eq!(activity(&FlowAccum { inflow: U256::MAX, outflow: U256::from(1) }), U256::MAX);
+    }
+
+    #[test]
+    fn history_limits_never_wrap_into_unbounded_sql() {
+        assert_eq!(history_limit(u64::MAX), 2000);
+        assert_eq!(history_limit(0), 1);
+        assert_eq!(history_limit(20), 20);
+    }
 
     #[test]
     fn format_units_whole_and_frac() {

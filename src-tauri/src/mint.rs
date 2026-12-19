@@ -7,8 +7,8 @@ pub mod allowlist;
 pub mod seadrop;
 
 const FLASHBOTS_RPC: &str = "https://rpc.flashbots.net";
-/// Max re-entry count into the receipt poller before a broadcasting task is
-/// declared failed (one attempt ≈ one scheduler run ≈ up to 30s of polling).
+/// Reconcile the full hash history after this many receipt windows. Private
+/// sends without a definitive receipt then require a manual recheck.
 const MAX_POLL_ATTEMPTS: i64 = 40;
 
 /// Robinhood Chain's sequencer accepts `eth_sendRawTransaction` directly.
@@ -38,8 +38,11 @@ const WAR_PROBE_FAST_SPAN_MS: i64 = 60_000;
 /// Wake this much before the reported start time and probe flat out.
 const WAR_WAKE_LEAD_MS: i64 = 150;
 /// If every probe fails with transport-class errors (not reverts) this long,
-/// fire blind rather than pin the wallet's lane on a flaky node forever.
-const WAR_BLIND_FIRE_MS: i64 = 45_000;
+/// stop without sending an unverified transaction.
+const WAR_TRANSPORT_TIMEOUT_MS: i64 = 45_000;
+const WAR_MAX_REARMS: i64 = 2;
+const WAR_BACKOFF_MS: i64 = 1_500;
+const WAR_DEFAULT_GAS: u64 = 300_000;
 /// After a wait longer than this the nonce/gas read is refreshed post-open.
 const WAR_REREAD_NONCE_MS: i64 = 3_000;
 
@@ -75,6 +78,22 @@ fn default_retry_until(mode: &str, scheduled_at: Option<i64>, explicit: Option<i
 /// Whether a reverted receipt should re-arm the task instead of failing it.
 fn war_requeue_applies(mode: &str, retry_until: Option<i64>, now_ms: i64) -> bool {
     mode == "execute" && retry_until.map(|d| now_ms < d).unwrap_or(false)
+}
+
+fn rearm_reverted(
+    conn: &rusqlite::Connection,
+    id: i64,
+    hash: &str,
+    now: i64,
+) -> AppResult<bool> {
+    let next = now.saturating_add(WAR_BACKOFF_MS);
+    Ok(conn.execute(
+        "UPDATE mint_tasks SET status='pending', tx_hash=NULL, prev_tx_hash=NULL,
+         tx_nonce=NULL, nonce_override=NULL, poll_attempts=0, bump_count=0,
+         war_rearms=war_rearms+1, scheduled_at=?1, error=?2, updated_at=?3
+         WHERE id=?4 AND status='broadcasting' AND war_rearms < ?5 AND retry_until > ?1",
+        rusqlite::params![next, format!("reverted on-chain (tx {hash}) — re-armed"), now, id, WAR_MAX_REARMS],
+    )? == 1)
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -183,42 +202,45 @@ impl Drop for LaneGuard {
     }
 }
 
-/// Kick off a background receipt poll for `id` unless one is already running.
-/// Detaching keeps the 30s poll window from ever holding a lane — fresh
-/// scheduled mints must be able to fire on the next 60ms tick.
-fn spawn_receipt_poll(id: i64) {
-    {
-        let mut g = POLL_IN_FLIGHT
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if !g.insert(id) {
-            return; // already polling this task
-        }
+// Hold the same guard from the durable stamp through the last send reply.
+// Otherwise the scheduler can start a receipt window during a slow broadcast.
+struct ReceiptGuard(i64);
+
+impl ReceiptGuard {
+    fn acquire(id: i64) -> Option<Self> {
+        lock_unpoisoned(&POLL_IN_FLIGHT).insert(id).then(|| Self(id))
     }
+}
+
+impl Drop for ReceiptGuard {
+    fn drop(&mut self) {
+        lock_unpoisoned(&POLL_IN_FLIGHT).remove(&self.0);
+    }
+}
+
+fn redacted_error(e: impl std::fmt::Display) -> String {
+    chain::redact_urls_in(&e.to_string())
+}
+
+/// Detach the receipt window so it cannot block the wallet's signing lane.
+fn spawn_receipt_poll(id: i64) {
+    let Some(guard) = ReceiptGuard::acquire(id) else { return };
     tokio::spawn(async move {
-        struct Release(i64);
-        impl Drop for Release {
-            fn drop(&mut self) {
-                let mut g = POLL_IN_FLIGHT
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                g.remove(&self.0);
-            }
-        }
-        let _release = Release(id);
-        if let Err(e) = process_task(id).await {
-            release_task_nonce(id);
-            crate::logging::error(
-                "mint.poll",
-                &format!("Mint #{id} receipt poll error: {e}"),
-            );
-            set_status(id, "failed", None, Some(&e.to_string()));
-            wallet_store::log_activity(
-                "mint.failed",
-                &format!("Mint #{id} receipt poll error: {e}"),
-                None,
-                false,
-            );
+        let _guard = guard;
+        if let Err(e) = poll_broadcast(id).await {
+            let e = redacted_error(e);
+            let msg = format!("Mint #{id} receipt poll error: {e}");
+            crate::logging::error("mint.poll", &msg);
+            // Never turn a stale poll error into a new broadcast or retry.
+            let _ = crate::db::with_conn(|conn| {
+                conn.execute(
+                    "UPDATE mint_tasks SET error=?1 WHERE id=?2 AND status='broadcasting'",
+                    rusqlite::params![e, id],
+                )?;
+                Ok(())
+            });
+            wallet_store::log_activity("mint.poll", &msg, None, false);
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         }
     });
 }
@@ -242,13 +264,14 @@ fn clear_lanes_for_tests() {
 
 /// Pending tasks that are due (or unscheduled) plus any in-flight broadcasts.
 pub fn count_runnable() -> AppResult<i64> {
+    let unlocked = crate::vault::is_unlocked()?;
     crate::db::with_conn(|conn| {
         let now = crate::db::now_ms();
         let n: i64 = conn.query_row(
             "SELECT COUNT(*) FROM mint_tasks WHERE
-             (status = 'pending' AND (scheduled_at IS NULL OR scheduled_at <= ?1))
+             (?2 AND status = 'pending' AND (scheduled_at IS NULL OR scheduled_at <= ?1))
              OR status = 'broadcasting'",
-            [now],
+            rusqlite::params![now, unlocked],
             |r| r.get(0),
         )?;
         Ok(n)
@@ -295,7 +318,7 @@ fn map_row(r: &rusqlite::Row) -> rusqlite::Result<MintTaskRow> {
 
 /// Statuses the UI must always see (queued / in flight / draft). Everything
 /// else is history and gets capped in [`list_tasks`].
-const ACTIVE_STATUSES: &str = "'pending','draft','signing','broadcasting'";
+const ACTIVE_STATUSES: &str = "'pending','draft','signing','broadcasting','unconfirmed'";
 /// Cap on finished rows returned to the frontend. The table grows forever;
 /// the IPC payload must not.
 const LIST_HISTORY_CAP: usize = 1000;
@@ -373,15 +396,18 @@ fn opt_trim(s: &Option<String>) -> Option<String> {
         .filter(|x| !x.is_empty() && x != "auto")
 }
 
-/// Pick the first endpoint whose chain_id matches `expected`, else the first
-/// endpoint that responds at all.  Used before signing so a dead primary RPC
+/// Pick the first endpoint whose chain ID matches the requested chain.
+/// Used before signing so a dead primary RPC
 /// (node-specific -32603, 503, timeout) does not block the whole task when a
 /// fallback endpoint is configured.
 ///
 /// All endpoints are probed concurrently and the first chain-matched answer
 /// wins: sequential probing cost a full request timeout *plus* rpc_call's
 /// retries (≈40s for a hung node) per dead entry, at fire time.
-async fn pick_healthy_endpoint(endpoints: &[String], expected_chain: i64) -> (String, Vec<String>) {
+pub(crate) async fn pick_healthy_endpoint(endpoints: &[String], expected_chain: i64) -> AppResult<String> {
+    if endpoints.is_empty() {
+        return Err(AppError::Rpc(format!("no RPC endpoint configured for chain {expected_chain}")));
+    }
     let mut set = tokio::task::JoinSet::new();
     for url in endpoints {
         let url = url.clone();
@@ -391,12 +417,10 @@ async fn pick_healthy_endpoint(endpoints: &[String], expected_chain: i64) -> (St
         });
     }
     let mut mismatch: Option<String> = None;
-    let mut healthy: Option<String> = None;
     while let Some(joined) = set.join_next().await {
         if let Ok((url, Ok(cid))) = joined {
             if cid == expected_chain {
-                healthy = Some(url);
-                break; // dropping the JoinSet aborts the remaining probes
+                return Ok(url); // dropping the JoinSet aborts the remaining probes
             } else if mismatch.is_none() {
                 mismatch = Some(format!(
                     "{} is chain {cid}, expected {expected_chain}",
@@ -405,24 +429,13 @@ async fn pick_healthy_endpoint(endpoints: &[String], expected_chain: i64) -> (St
             }
         }
     }
-    if let Some(url) = healthy {
-        return (url, endpoints.to_vec());
-    }
-    // No chain-matched endpoint; fall back to the first entry and let the
-    // downstream chain-id check report the mismatch explicitly.
-    if let Some(m) = mismatch {
-        wallet_store::log_activity(
-            "rpc.warn",
-            &format!("No endpoint matches the task chain: {m}"),
-            None,
-            false,
-        );
-    }
-    (endpoints[0].clone(), endpoints.to_vec())
+    Err(AppError::Rpc(mismatch.unwrap_or_else(|| {
+        format!("RPC connection failed: cannot verify chain {expected_chain}")
+    })))
 }
 
-/// Deterministic failures: retrying the identical signed tx/calldata cannot
-/// succeed, so these must never be auto-requeued or polled as "maybe landed".
+/// Pre-sign errors that cannot be fixed by an immediate automatic retry.
+/// After signing, a nonce conflict can also indicate an earlier acceptance.
 fn is_permanent_err(msg: &str) -> bool {
     let m = msg.to_ascii_lowercase();
     const PERMANENT: [&str; 12] = [
@@ -547,7 +560,7 @@ fn rpc_error_data_hex(raw: &str) -> Option<String> {
 ///   * `data: "0x........"` custom-error selectors
 ///   * Solidity `Error(string)` / `Panic(uint256)` payloads
 fn decode_rpc_error(e: &AppError) -> String {
-    let raw = e.to_string();
+    let raw = redacted_error(e);
     let lower = raw.to_ascii_lowercase();
 
     if let Some(d) = rpc_error_data_hex(&raw) {
@@ -586,8 +599,8 @@ enum ProbeVerdict {
 /// Final verdict of the war-window loop.
 #[derive(Debug)]
 enum WarVerdict {
-    /// Probe confirmed the drop is open (or the blind-fire valve tripped).
-    Ready,
+    /// Probe succeeded. Carry the possibly extended deadline through preflight.
+    Ready(i64),
     /// Stopped without sending: terminal revert or window known to be lost.
     Terminal(String),
     /// Stopped without sending: the window elapsed before the drop opened.
@@ -598,7 +611,7 @@ enum WarVerdict {
 /// word that follows it. `None` when the payload is not a selector+words shape.
 fn selector_and_words(data_hex: &str) -> Option<(String, Vec<u128>)> {
     let h = data_hex.trim_start_matches("0x");
-    if h.len() < 8 || !h[..8].chars().all(|c| c.is_ascii_hexdigit()) {
+    if h.len() < 8 || !h.is_ascii() || !h[..8].chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }
     let selector = h[..8].to_ascii_lowercase();
@@ -616,18 +629,13 @@ fn selector_and_words(data_hex: &str) -> Option<(String, Vec<u128>)> {
 fn classify_error_string(data_hex: &str) -> ProbeVerdict {
     let h = data_hex.trim_start_matches("0x");
     let msg = (|| -> Option<String> {
-        if h.len() < 8 + 128 {
+        if !h.is_ascii() || h.len() < 8 + 128 {
             return None;
         }
         let len = usize::from_str_radix(&h[8 + 64..8 + 128], 16).ok()?;
-        let start = 8 + 128;
-        if h.len() < start + len * 2 {
-            return None;
-        }
-        let bytes: Option<Vec<u8>> = (0..len)
-            .map(|i| u8::from_str_radix(&h[start + i * 2..start + i * 2 + 2], 16).ok())
-            .collect();
-        String::from_utf8(bytes?).ok()
+        let start = 8usize + 128;
+        let end = start.checked_add(len.checked_mul(2)?)?;
+        String::from_utf8(hex::decode(h.get(start..end)?).ok()?).ok()
     })();
     match msg {
         Some(m) => {
@@ -757,7 +765,7 @@ async fn wait_for_mint_ready(
         let mut round_note: Option<String> = None;
         for url in endpoints {
             match chain::rpc_call(url, "eth_call", serde_json::json!([tx, "latest"])).await {
-                Ok(_) => return WarVerdict::Ready,
+                Ok(_) => return WarVerdict::Ready(deadline),
                 Err(e) => match probe_verdict(&e, crate::db::now_ms()) {
                     ProbeVerdict::Terminal(msg) => return WarVerdict::Terminal(msg),
                     ProbeVerdict::NotYet { wake_at_ms, note } => {
@@ -796,17 +804,10 @@ async fn wait_for_mint_ready(
         if saw_revert {
             transport_since = None;
         } else {
-            // No endpoint even executed the call — fire blind rather than pin
-            // the wallet's lane on a flaky node forever.
+            // A failed probe cannot establish that the planned gas is sufficient.
             let since = *transport_since.get_or_insert(round_started);
-            if crate::db::now_ms() - since > WAR_BLIND_FIRE_MS {
-                crate::logging::warn(
-                    "mint.war",
-                    &format!(
-                        "Mint #{id}: every probe is a transport failure — firing blind ({last_note})"
-                    ),
-                );
-                return WarVerdict::Ready;
+            if crate::db::now_ms() - since > WAR_TRANSPORT_TIMEOUT_MS {
+                return WarVerdict::Terminal(format!("war probe unavailable: {last_note}"));
             }
         }
         // The chain can report the real open time (NotActive args): extend the
@@ -874,12 +875,17 @@ async fn read_chain_nonce_and_gas(
                 }
             },
         );
-        if let Ok(cid) = cid {
-            if cid != expected_chain_id {
+        match cid {
+            Ok(cid) if cid == expected_chain_id => {}
+            Ok(cid) => {
                 last_err = Some(format!(
                     "{} is chain {cid}, expected {expected_chain_id}",
                     chain::redact_rpc(url)
                 ));
+                continue;
+            }
+            Err(e) => {
+                last_err = Some(format!("cannot verify chain ID: {e}"));
                 continue;
             }
         }
@@ -1005,20 +1011,46 @@ async fn diagnose_empty_revert(
     })
 }
 
-/// Core enqueue logic. `status` is `"pending"` (auto-run) or `"draft"` (manual promote).
-/// `kind` is `"mint"` or `"transfer"` — both run on the same scheduler.
 pub(crate) fn enqueue_inner(a: EnqueueArgs, status: &str, kind: &str) -> AppResult<MintTaskRow> {
+    enqueue_batch(vec![a], status, kind)?.pop()
+        .ok_or_else(|| AppError::Other("no task inserted".into()))
+}
+
+/// Commit a whole batch before the scheduler can see any of its steps.
+pub(crate) fn enqueue_batch(args: Vec<EnqueueArgs>, status: &str, kind: &str) -> AppResult<Vec<MintTaskRow>> {
     if !crate::vault::is_unlocked()? {
         return Err(AppError::VaultLocked);
     }
+    let inserts = args.into_iter()
+        .map(|a| prepare_insert(a, status, kind))
+        .collect::<AppResult<Vec<_>>>()?;
+    let tasks = crate::db::with_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        let mut rows = Vec::with_capacity(inserts.len());
+        let sql = format!("SELECT {SELECT_COLS} FROM mint_tasks WHERE id=?1");
+        for insert in inserts {
+            let id = insert(&tx)?;
+            rows.push(tx.query_row(&sql, [id], map_row)?);
+        }
+        tx.commit()?;
+        Ok(rows)
+    })?;
+    for task in &tasks {
+        log_enqueue(task);
+    }
+    Ok(tasks)
+}
+
+fn prepare_insert<'a>(
+    a: EnqueueArgs, status: &'a str, kind: &'a str,
+) -> AppResult<impl FnOnce(&rusqlite::Connection) -> AppResult<i64> + 'a> {
     if a.wallet_id <= 0 {
         return Err(AppError::Invalid("wallet_id required".into()));
     }
-    wallet_store::get_wallet(a.wallet_id)?;
     if a.quantity < 1 {
         return Err(AppError::Invalid("quantity >= 1".into()));
     }
-    let c = a.contract.trim();
+    let c = a.contract.trim().to_ascii_lowercase();
     if c.len() != 42 || !c.starts_with("0x") || !c[2..].chars().all(|ch| ch.is_ascii_hexdigit()) {
         return Err(AppError::Invalid(
             "contract must be 0x + 40 hex chars".into(),
@@ -1026,6 +1058,9 @@ pub(crate) fn enqueue_inner(a: EnqueueArgs, status: &str, kind: &str) -> AppResu
     }
     if a.chain_id <= 0 {
         return Err(AppError::Invalid("chain_id required".into()));
+    }
+    if a.flashbots && a.chain_id != 1 {
+        return Err(AppError::Invalid("Flashbots Protect requires Ethereum mainnet".into()));
     }
     let mode = a.mode.as_deref().unwrap_or("execute").trim().to_string();
     validate_mode(&mode)?;
@@ -1132,8 +1167,8 @@ pub(crate) fn enqueue_inner(a: EnqueueArgs, status: &str, kind: &str) -> AppResu
         }
     }
     if let Some(n) = opt_trim(&a.nonce_override) {
-        n.parse::<u64>()
-            .map_err(|_| AppError::Invalid("nonce must be a number or auto".into()))?;
+        n.parse::<u64>().ok().filter(|x| i64::try_from(*x).is_ok())
+            .ok_or_else(|| AppError::Invalid("nonce must fit a non-negative SQLite integer".into()))?;
     }
 
     let now = crate::db::now_ms();
@@ -1174,7 +1209,12 @@ pub(crate) fn enqueue_inner(a: EnqueueArgs, status: &str, kind: &str) -> AppResu
     };
     let value_wei = a.value_wei.as_ref().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
 
-    let id = crate::db::with_conn(|conn| {
+    Ok(move |conn: &rusqlite::Connection| {
+        use rusqlite::OptionalExtension;
+        if !conn.query_row("SELECT EXISTS(SELECT 1 FROM wallets WHERE id=?1)",
+            [a.wallet_id], |r| r.get::<_, bool>(0))? {
+            return Err(AppError::NotFound(format!("wallet {}", a.wallet_id)));
+        }
         // Idempotency guard: a double-click/duplicate submit must not insert a
         // second row that would sign a second tx for the same mint. `IS` is
         // NULL-safe, so unscheduled tasks and empty opensea_ref still compare.
@@ -1184,11 +1224,11 @@ pub(crate) fn enqueue_inner(a: EnqueueArgs, status: &str, kind: &str) -> AppResu
         let dup: Option<i64> = conn
             .query_row(
                 "SELECT id FROM mint_tasks
-                  WHERE wallet_id=?1 AND chain_id=?2 AND contract=?3
+                  WHERE wallet_id=?1 AND chain_id=?2 AND contract=?3 COLLATE NOCASE
                     AND calldata IS ?4 AND opensea_ref IS ?5 AND scheduled_at IS ?6
                     AND mode IS ?7 AND function_name IS ?8 AND parameters IS ?9
                     AND quantity=?10 AND value_wei IS ?11 AND kind=?12
-                    AND status IN ('pending','signing','broadcasting')
+                    AND status IN ('draft','pending','signing','broadcasting','unconfirmed')
                   LIMIT 1",
                 rusqlite::params![
                     a.wallet_id,
@@ -1206,10 +1246,10 @@ pub(crate) fn enqueue_inner(a: EnqueueArgs, status: &str, kind: &str) -> AppResu
                 ],
                 |r| r.get(0),
             )
-            .ok();
+            .optional()?;
         if let Some(dup_id) = dup {
             return Err(AppError::Invalid(format!(
-                "task #{dup_id} is already queued for this wallet and payload — cancel it first"
+                "task #{dup_id} is already queued or awaiting confirmation for this wallet and payload"
             )));
         }
         conn.execute(
@@ -1247,8 +1287,11 @@ pub(crate) fn enqueue_inner(a: EnqueueArgs, status: &str, kind: &str) -> AppResu
             ],
         )?;
         Ok(conn.last_insert_rowid())
-    })?;
+    })
+}
 
+fn log_enqueue(task: &MintTaskRow) {
+    let kind = task.kind.as_str();
     let noun = match kind {
         "transfer" => "transfer",
         "approval" => "approval",
@@ -1265,15 +1308,13 @@ pub(crate) fn enqueue_inner(a: EnqueueArgs, status: &str, kind: &str) -> AppResu
             _ => "mint.enqueue",
         },
         &format!(
-            "{} {noun} #{id} → {c} x{} on chain {} ({mode})",
-            if status == "draft" { "Drafted" } else { "Queued" },
-            a.quantity,
-            a.chain_id
+            "{} {noun} #{} → {} x{} on chain {} ({})",
+            if task.status == "draft" { "Drafted" } else { "Queued" },
+            task.id, task.contract, task.quantity, task.chain_id, task.mode
         ),
         None,
         true,
     );
-    get_task(id)
 }
 
 /// Queue a mint task for immediate processing by the auto-run scheduler.
@@ -1287,15 +1328,31 @@ pub fn enqueue_draft(a: EnqueueArgs) -> AppResult<MintTaskRow> {
     enqueue_inner(a, "draft", "mint")
 }
 
+// Also guard legacy duplicates that predate the insert check. The oldest
+// draft wins in a bulk promotion, regardless of SQLite's update order.
+fn promote_drafts(id: Option<i64>) -> AppResult<usize> {
+    crate::db::with_conn(|conn| {
+        Ok(conn.execute(
+            "UPDATE mint_tasks AS d SET status='pending', updated_at=?1
+             WHERE d.status='draft' AND (?2 IS NULL OR d.id=?2)
+               AND NOT EXISTS (
+                 SELECT 1 FROM mint_tasks t
+                 WHERE t.wallet_id=d.wallet_id AND t.chain_id=d.chain_id
+                   AND t.contract=d.contract COLLATE NOCASE AND t.kind=d.kind
+                   AND t.calldata IS d.calldata AND t.opensea_ref IS d.opensea_ref
+                   AND t.scheduled_at IS d.scheduled_at AND t.mode IS d.mode
+                   AND t.function_name IS d.function_name AND t.parameters IS d.parameters
+                   AND t.quantity=d.quantity AND t.value_wei IS d.value_wei
+                   AND (t.status IN ('pending','signing','broadcasting','unconfirmed')
+                        OR (t.status='draft' AND t.id<d.id)))",
+            rusqlite::params![crate::db::now_ms(), id],
+        )?)
+    })
+}
+
 /// Promote a draft task to `pending` so the auto-run scheduler picks it up.
 pub fn promote_task(id: i64) -> AppResult<MintTaskRow> {
-    let now = crate::db::now_ms();
-    let n = crate::db::with_conn(|conn| {
-        Ok(conn.execute(
-            "UPDATE mint_tasks SET status='pending', updated_at=?1 WHERE id=?2 AND status='draft'",
-            rusqlite::params![now, id],
-        )?)
-    })?;
+    let n = promote_drafts(Some(id))?;
     if n == 0 {
         let t = get_task(id)?;
         if t.status != "draft" {
@@ -1304,6 +1361,7 @@ pub fn promote_task(id: i64) -> AppResult<MintTaskRow> {
                 t.status
             )));
         }
+        return Err(AppError::Invalid("an identical task is already queued or drafted".into()));
     }
     wallet_store::log_activity(
         "mint.promote",
@@ -1317,65 +1375,142 @@ pub fn promote_task(id: i64) -> AppResult<MintTaskRow> {
 /// On-chain verdict for a hash already stored on a failed task.
 #[derive(Debug, PartialEq, Eq)]
 enum TxVerdict {
+    /// The mined nonce advanced, but none of our private attempts landed.
+    Superseded,
     /// No node has it: receipt absent and mempool empty — safe to re-sign.
     Safe,
     /// Confirmed successfully — retrying would mint twice.
-    Confirmed,
+    Confirmed(String),
     /// Confirmed but reverted (nonce consumed, nothing minted) — safe to retry.
-    Reverted,
+    Reverted(String),
     /// Still sitting in some node's mempool — retrying would replace it.
     Mempool,
 }
 
-/// Check a stored tx hash across the task's endpoints (chain default last).
-/// `Err` means no endpoint could be consulted — callers must treat that as
-/// "do not retry" rather than "assume safe".
-async fn verify_stored_tx(task: &MintTaskRow, hash: &str) -> Result<TxVerdict, String> {
-    let chains = chain::list_chains().map_err(|e| e.to_string())?;
-    let chain_row = chains
+fn attempt_hashes(task: &MintTaskRow) -> AppResult<Vec<String>> {
+    let mut hashes = Vec::new();
+    for h in task.tx_hash.iter().chain(task.prev_tx_hash.iter()) {
+        if !hashes.contains(h) {
+            hashes.push(h.clone());
+        }
+    }
+    crate::db::with_conn(|conn| {
+        let mut stmt = conn.prepare("SELECT tx_hash FROM mint_tx_hashes WHERE task_id=?1")?;
+        for row in stmt.query_map([task.id], |r| r.get::<_, String>(0))? {
+            let hash = row?;
+            if !hashes.contains(&hash) {
+                hashes.push(hash);
+            }
+        }
+        Ok(hashes)
+    })
+}
+
+/// Missing, malformed or partial replies cannot prove that a nonce is free.
+async fn verify_stored_tx(task: &MintTaskRow) -> Result<TxVerdict, String> {
+    let chain_row = chain::list_chains().map_err(|e| e.to_string())?
         .into_iter()
         .find(|c| c.chain_id == task.chain_id)
         .ok_or_else(|| format!("chain {} unavailable", task.chain_id))?;
-    let endpoints: Vec<String> = parse_rpc_list(task, &chain_row.rpc_url);
-    let mut answered = false;
-    for url in &endpoints {
-        // Only an endpoint on the right chain can prove anything here — a
-        // mismatched node answering "no receipt" would fake a Safe verdict.
-        match chain::eth_chain_id(url).await {
-            Ok(cid) if cid == task.chain_id => {}
-            _ => continue,
+    let endpoints = parse_rpc_list(task, &chain_row.rpc_url);
+    verify_endpoints(task, &endpoints).await
+}
+
+fn mined_nonce_advanced(reply: &serde_json::Value, nonce: u64) -> bool {
+    reply.get("result").and_then(|v| v.as_str())
+        .and_then(|s| s.strip_prefix("0x"))
+        .filter(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_hexdigit()))
+        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+        .is_some_and(|latest| latest > nonce)
+}
+
+async fn verify_endpoints(task: &MintTaskRow, endpoints: &[String]) -> Result<TxVerdict, String> {
+    let hashes = attempt_hashes(task).map_err(|e| e.to_string())?;
+    let mut complete = !endpoints.is_empty() && !hashes.is_empty();
+    let mut in_pool = false;
+    let private = if task.flashbots {
+        task.wallet_id.and_then(|id| wallet_store::get_wallet(id).ok()).and_then(|wallet| {
+            crate::db::with_conn(|conn| {
+                Ok(conn.query_row("SELECT tx_nonce FROM mint_tasks WHERE id=?1", [task.id],
+                    |row| row.get::<_, u64>(0))?)
+            }).ok().map(|nonce| (wallet.address, nonce))
+        })
+    } else {
+        None
+    };
+    let mut superseded = private.is_some();
+    for url in endpoints {
+        if !matches!(chain::eth_chain_id(url).await, Ok(cid) if cid == task.chain_id) {
+            complete = false;
+            continue;
         }
-        match chain::get_receipt(url, hash).await {
-            Ok(Some(receipt)) => {
-                let reverted = receipt.get("status").and_then(|s| s.as_str()) == Some("0x0");
-                return Ok(if reverted {
-                    TxVerdict::Reverted
-                } else {
-                    TxVerdict::Confirmed
-                });
+        // Read the mined nonce BEFORE receipts: a tx mined between these calls
+        // must not be mistaken for a different tx consuming its nonce.
+        if let Some((address, nonce)) = &private {
+            let reply = chain::rpc_call(url, "eth_getTransactionCount",
+                serde_json::json!([address, "latest"])).await;
+            superseded &= reply.is_ok_and(|v| mined_nonce_advanced(&v, *nonce));
+        }
+        for hash in &hashes {
+            match chain::get_receipt(url, hash).await {
+                Ok(Some(receipt)) => {
+                    return Ok(if receipt["status"] == "0x0" {
+                        TxVerdict::Reverted(hash.clone())
+                    } else {
+                        TxVerdict::Confirmed(hash.clone())
+                    });
+                }
+                Ok(None) => {}
+                Err(_) => complete = false,
             }
-            Ok(None) => answered = true, // right chain, reachable, no receipt yet
-            Err(_) => {}
-        }
-        if let Ok(v) = chain::rpc_call(
-            url,
-            "eth_getTransactionByHash",
-            serde_json::json!([hash]),
-        )
-        .await
-        {
-            answered = true;
-            let held = v.get("result").map(|r| !r.is_null()).unwrap_or(false);
-            if held {
-                return Ok(TxVerdict::Mempool);
+            match chain::rpc_call(url, "eth_getTransactionByHash", serde_json::json!([hash])).await {
+                Ok(v) if v.get("result").is_some_and(|r| r.is_null()) => {}
+                Ok(v) if v.pointer("/result/hash").and_then(|h| h.as_str())
+                    .is_some_and(|h| h.eq_ignore_ascii_case(hash)) => in_pool = true,
+                _ => complete = false,
             }
         }
     }
-    if answered {
+    // A stale mempool reply for a replacement cannot overrule a mined original.
+    if in_pool {
+        Ok(TxVerdict::Mempool)
+    } else if complete && superseded && hashes.len() as i64 > task.bump_count {
+        Ok(TxVerdict::Superseded)
+    } else if complete && !task.flashbots && hashes.len() as i64 > task.bump_count {
         Ok(TxVerdict::Safe)
     } else {
-        Err("no RPC endpoint reachable".into())
+        Err("incomplete transaction history, private broadcast or RPC results".into())
     }
+}
+
+/// Recheck the exact snapshot under the DB lock after asynchronous RPC calls.
+/// Only the caller that wins the state transition may release its old nonce.
+fn reset_verified_task(task: &MintTaskRow, release: bool) -> AppResult<bool> {
+    crate::db::with_conn(|conn| {
+        let conn = conn.unchecked_transaction()?;
+        let nonce: Option<i64> = conn.query_row(
+            "SELECT tx_nonce FROM mint_tasks WHERE id=?1", [task.id], |r| r.get(0),
+        )?;
+        let changed = conn.execute(
+            "UPDATE mint_tasks
+                SET status='pending', error=NULL, tx_hash=NULL, prev_tx_hash=NULL,
+                    bump_count=0, tx_nonce=NULL, poll_attempts=0, auto_retries=0,
+                    war_rearms=0, updated_at=?1
+              WHERE id=?2 AND status IN ('failed','canceled','cancelled')
+                AND tx_hash IS ?3 AND updated_at=?4",
+            rusqlite::params![crate::db::now_ms(), task.id, task.tx_hash, task.updated_at],
+        )?;
+        if changed == 1 {
+            conn.execute("DELETE FROM mint_tx_hashes WHERE task_id=?1", [task.id])?;
+        }
+        conn.commit()?;
+        if changed == 1 && release {
+            if let (Some(wallet), Some(nonce)) = (task.wallet_id, nonce) {
+                crate::nonce::release(wallet, task.chain_id, nonce as u64);
+            }
+        }
+        Ok(changed == 1)
+    })
 }
 
 /// Reset a failed task back to `pending` so it can be retried.
@@ -1390,42 +1525,25 @@ pub async fn retry_task(id: i64) -> AppResult<MintTaskRow> {
             task.status
         )));
     }
-    if let Some(hash) = task.tx_hash.clone() {
-        match verify_stored_tx(&task, &hash).await {
-            Ok(TxVerdict::Confirmed) => {
-                return Err(AppError::Invalid(format!(
-                    "tx {hash} already confirmed on-chain — not retrying (would mint twice)"
-                )));
+    let release = if let Some(hash) = &task.tx_hash {
+        match verify_stored_tx(&task).await {
+            Ok(TxVerdict::Confirmed(_)) => {
+                return Err(AppError::Invalid(format!("task {id} already confirmed — retry blocked")));
             }
             Ok(TxVerdict::Mempool) => {
-                return Err(AppError::Invalid(format!(
-                    "tx {hash} is still in the mempool — wait for it, re-signing would replace it"
-                )));
+                return Err(AppError::Invalid(format!("task {id} still in the mempool — retry blocked")));
             }
-            Ok(TxVerdict::Safe) => release_task_nonce(id),
-            Ok(TxVerdict::Reverted) => {}
+            Ok(TxVerdict::Safe) => true,
+            Ok(TxVerdict::Reverted(_) | TxVerdict::Superseded) => false,
             Err(e) => {
-                return Err(AppError::Invalid(format!(
-                    "cannot verify tx {hash}: {e} — not retrying"
-                )));
+                return Err(AppError::Invalid(format!("cannot verify tx {hash}: {e} — retry blocked")));
             }
         }
-    }
-    let now = crate::db::now_ms();
-    let n = crate::db::with_conn(|conn| {
-        Ok(conn.execute(
-            "UPDATE mint_tasks
-                SET status='pending', error=NULL, tx_hash=NULL, prev_tx_hash=NULL,
-                    bump_count=0, tx_nonce=NULL, poll_attempts=0, auto_retries=0,
-                    updated_at=?1
-              WHERE id=?2 AND status IN ('failed','canceled','cancelled')",
-            rusqlite::params![now, id],
-        )?)
-    })?;
-    if n == 0 {
-        return Err(AppError::Invalid(format!(
-            "task {id} is no longer retryable"
-        )));
+    } else {
+        false
+    };
+    if !reset_verified_task(&task, release)? {
+        return Err(AppError::Invalid(format!("task {id} is no longer retryable")));
     }
     wallet_store::log_activity(
         "mint.retry",
@@ -1451,31 +1569,22 @@ pub async fn retry_all_failed() -> AppResult<i64> {
         }
         Ok(out)
     })?;
-    let now = crate::db::now_ms();
     let mut n = 0i64;
     let mut skipped = 0u32;
     for task in &candidates {
-        if let Some(hash) = task.tx_hash.clone() {
-            match verify_stored_tx(task, &hash).await {
-                Ok(TxVerdict::Confirmed) | Ok(TxVerdict::Mempool) | Err(_) => {
+        let release = if task.tx_hash.is_some() {
+            match verify_stored_tx(task).await {
+                Ok(TxVerdict::Confirmed(_) | TxVerdict::Mempool) | Err(_) => {
                     skipped += 1;
                     continue;
                 }
-                Ok(TxVerdict::Safe) => release_task_nonce(task.id),
-                Ok(TxVerdict::Reverted) => {}
+                Ok(TxVerdict::Safe) => true,
+                Ok(TxVerdict::Reverted(_) | TxVerdict::Superseded) => false,
             }
-        }
-        let cleared = crate::db::with_conn(|conn| {
-            Ok(conn.execute(
-                "UPDATE mint_tasks
-                    SET status='pending', error=NULL, tx_hash=NULL, prev_tx_hash=NULL,
-                        bump_count=0, tx_nonce=NULL, poll_attempts=0, auto_retries=0,
-                        updated_at=?1
-                  WHERE id=?2 AND status IN ('failed','canceled','cancelled')",
-                rusqlite::params![now, task.id],
-            )?)
-        })?;
-        if cleared > 0 {
+        } else {
+            false
+        };
+        if reset_verified_task(task, release)? {
             n += 1;
         }
     }
@@ -1483,7 +1592,7 @@ pub async fn retry_all_failed() -> AppResult<i64> {
         wallet_store::log_activity(
             "mint.retry",
             &format!(
-                "Skipped {skipped} task(s) on bulk retry — tx already confirmed or still in mempool"
+                "Skipped {skipped} task(s) on bulk retry — confirmed, pending or unverified"
             ),
             None,
             false,
@@ -1502,13 +1611,7 @@ pub async fn retry_all_failed() -> AppResult<i64> {
 
 /// Promote every draft task in one call (bulk "queue all drafts").
 pub fn promote_all_drafts() -> AppResult<i64> {
-    let now = crate::db::now_ms();
-    let n = crate::db::with_conn(|conn| {
-        Ok(conn.execute(
-            "UPDATE mint_tasks SET status='pending', updated_at=?1 WHERE status='draft'",
-            rusqlite::params![now],
-        )?)
-    })?;
+    let n = promote_drafts(None)?;
     if n > 0 {
         wallet_store::log_activity(
             "mint.promote",
@@ -1522,8 +1625,16 @@ pub fn promote_all_drafts() -> AppResult<i64> {
 
 pub fn cancel_task(id: i64) -> AppResult<()> {
     let n = crate::db::with_conn(|conn| {
+        // Keep the dependency visible to subsequent steps in the same batch.
+        if conn.execute(
+            "UPDATE mint_tasks SET status='canceled', updated_at=?2
+             WHERE id=?1 AND kind='swap' AND status IN ('pending','draft')",
+            rusqlite::params![id, crate::db::now_ms()],
+        )? == 1 {
+            return Ok(1);
+        }
         Ok(conn.execute(
-            "DELETE FROM mint_tasks WHERE id = ?1 AND status IN ('pending','draft')",
+            "DELETE FROM mint_tasks WHERE id = ?1 AND kind <> 'swap' AND status IN ('pending','draft')",
             [id],
         )?)
     })?;
@@ -1554,26 +1665,63 @@ fn set_status(id: i64, status: &str, tx_hash: Option<&str>, error: Option<&str>)
     });
 }
 
+/// Fail before sending if SQLite cannot durably associate this locally signed
+/// transaction with the task. A best-effort status update is unsafe here.
+fn record_broadcast(id: i64, hash: &str, nonce: u64) -> AppResult<()> {
+    crate::db::with_conn(|conn| {
+        let conn = conn.unchecked_transaction()?;
+        let changed = conn.execute(
+            "UPDATE mint_tasks SET status='broadcasting', tx_hash=?1, tx_nonce=?2,
+                    error=NULL, updated_at=?3
+             WHERE id=?4 AND status='signing' AND tx_hash IS NULL",
+            rusqlite::params![hash, nonce, crate::db::now_ms(), id],
+        )?;
+        if changed != 1 {
+            return Err(AppError::Other("task is no longer awaiting broadcast".into()));
+        }
+        conn.execute("DELETE FROM mint_tx_hashes WHERE task_id=?1", [id])?;
+        conn.execute("INSERT INTO mint_tx_hashes(task_id,tx_hash) VALUES (?1,?2)",
+            rusqlite::params![id, hash])?;
+        conn.commit()?;
+        Ok(())
+    })
+}
+
+fn remember_replacement(task: &MintTaskRow, hash: &str) -> AppResult<()> {
+    crate::db::with_conn(|conn| {
+        let conn = conn.unchecked_transaction()?;
+        // Include both hashes for rows created before hash history existed.
+        for h in task.tx_hash.iter().chain(task.prev_tx_hash.iter())
+            .map(String::as_str).chain(std::iter::once(hash))
+        {
+            conn.execute("INSERT OR IGNORE INTO mint_tx_hashes(task_id,tx_hash) VALUES (?1,?2)",
+                rusqlite::params![task.id, h])?;
+        }
+        conn.commit()?;
+        Ok(())
+    })
+}
+
 /// Hand this task's reserved nonce back to the shared allocator.
 ///
-/// Called from terminal failure paths. Safe even when the tx did land: the
-/// next reserve reads the chain's `pending` count, sees the higher number and
-/// re-adopts it — the rewind is immediately overwritten.
+/// Consume the reservation once. A later retry must not rewind another task.
 fn release_task_nonce(id: i64) {
-    let row = crate::db::with_conn(|conn| {
-        let r: rusqlite::Result<(i64, i64, Option<i64>)> = conn.query_row(
+    let result = crate::db::with_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        let (wallet, chain, nonce): (i64, i64, Option<i64>) = tx.query_row(
             "SELECT COALESCE(wallet_id, 0), chain_id, tx_nonce FROM mint_tasks WHERE id=?1",
             [id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        );
-        Ok(r.ok())
+        )?;
+        tx.execute("UPDATE mint_tasks SET tx_nonce=NULL WHERE id=?1", [id])?;
+        tx.commit()?;
+        if let Some(nonce) = nonce {
+            crate::nonce::release(wallet, chain, nonce as u64);
+        }
+        Ok(())
     });
-    if let Ok(Some((wallet_id, chain_id, Some(nonce)))) = row {
-        crate::nonce::release(wallet_id, chain_id, nonce as u64);
-        crate::logging::info(
-            "mint.nonce",
-            &format!("Mint #{id}: released unused nonce {nonce}"),
-        );
+    if let Err(e) = result {
+        crate::logging::warn("mint.nonce", &redacted_error(e));
     }
 }
 
@@ -1952,9 +2100,12 @@ fn parse_rpc_list(task: &MintTaskRow, chain_default: &str) -> Vec<String> {
     if let Some(json) = &task.rpc_endpoints {
         if let Ok(list) = serde_json::from_str::<Vec<String>>(json) {
             for u in list {
-                let t = u.trim().to_string();
-                if !t.is_empty() && !out.contains(&t) {
-                    out.push(t);
+                for template in chain::endpoint_list(&u) {
+                    for url in chain::expand_rpc_url(&template) {
+                        if !out.contains(&url) {
+                            out.push(url);
+                        }
+                    }
                 }
             }
         }
@@ -1964,8 +2115,16 @@ fn parse_rpc_list(task: &MintTaskRow, chain_default: &str) -> Vec<String> {
             out.push(url);
         }
     }
-    if task.flashbots && !out.iter().any(|u| u.contains("flashbots")) {
-        out.push(FLASHBOTS_RPC.to_string());
+    if task.flashbots && task.chain_id == 1 {
+        // The same list drives the initial send and every fee replacement.
+        // Preserve explicit Protect paths, never mix in public fallbacks.
+        out.retain(|endpoint| reqwest::Url::parse(endpoint).is_ok_and(|url| {
+            url.scheme() == "https" && url.host_str() == Some("rpc.flashbots.net")
+                && url.port().is_none() && url.username().is_empty() && url.password().is_none()
+        }));
+        if out.is_empty() {
+            out.push(FLASHBOTS_RPC.to_string());
+        }
     }
     out
 }
@@ -2123,7 +2282,7 @@ pub async fn prep_task(id: i64) {
         }
         wallet_store::log_activity(
             "mint.prep",
-            &format!("Prep for task {id} failed: {e}"),
+            &format!("Prep for task {id} failed: {}", redacted_error(e)),
             None,
             false,
         );
@@ -2131,6 +2290,9 @@ pub async fn prep_task(id: i64) {
 }
 
 async fn prep_inner(id: i64) -> AppResult<()> {
+    if !crate::vault::is_unlocked()? {
+        return Ok(());
+    }
     let task = get_task(id)?;
     if task.status != "pending" {
         return Ok(());
@@ -2233,14 +2395,14 @@ async fn prep_inner(id: i64) -> AppResult<()> {
                 Ok(None) => {}
                 Err(e) => wallet_store::log_activity(
                     "mint.prep",
-                    &format!("Task {id}: collection warm-up failed: {e}"),
+                    &format!("Task {id}: collection warm-up failed: {}", redacted_error(e)),
                     None,
                     false,
                 ),
             },
             Err(e) => wallet_store::log_activity(
                 "mint.prep",
-                &format!("Task {id}: OpenSea client unavailable: {e}"),
+                &format!("Task {id}: OpenSea client unavailable: {}", redacted_error(e)),
                 None,
                 false,
             ),
@@ -2251,6 +2413,14 @@ async fn prep_inner(id: i64) -> AppResult<()> {
 
 fn collection_cache_key(collection: &str, chain_id: i64) -> String {
     format!("{}|{}", collection.trim().to_lowercase(), chain_id)
+}
+
+fn launch_plan(task: &MintTaskRow) -> Result<(bool, Option<u64>), String> {
+    let launch = task.mode == "execute" && (task.scheduled_at.is_some() || task.retry_until.is_some());
+    let gas = task.gas_limit.as_deref().map(str::parse::<u64>).transpose()
+        .map_err(|_| "bad gas_limit".to_string())?
+        .or_else(|| launch.then_some(WAR_DEFAULT_GAS));
+    Ok((launch, gas))
 }
 
 /// Fire-time simulation for a scheduled execute task. Report-only: a timing
@@ -2264,12 +2434,15 @@ async fn preflight_check(task_id: i64, task: &MintTaskRow, url: &str, wallet_add
     let Ok(value_u) = parse_u128_hex_or_dec(&value_wei) else {
         return;
     };
-    let tx = serde_json::json!({
+    let mut tx = serde_json::json!({
         "from": wallet_address,
         "to": task.contract,
         "data": calldata,
         "value": format!("0x{:x}", value_u),
     });
+    if let Ok((_, Some(gas))) = launch_plan(task) {
+        tx["gas"] = serde_json::json!(format!("0x{gas:x}"));
+    }
     match chain::rpc_call(url, "eth_call", serde_json::json!([tx, "latest"])).await {
         Ok(_) => {} // predicted success — nothing to report
         Err(e) => {
@@ -2298,7 +2471,7 @@ async fn preflight_check(task_id: i64, task: &MintTaskRow, url: &str, wallet_add
                 } else {
                     // Loud: surface on the task row (error column, task stays
                     // pending) so the Minting table shows it before launch.
-                    set_status(task_id, "pending", None, Some(&msg));
+                    record_preflight_warning(task_id, &msg);
                     wallet_store::log_activity(
                         "mint.preflight",
                         &format!("Mint #{task_id}: {msg}"),
@@ -2313,7 +2486,7 @@ async fn preflight_check(task_id: i64, task: &MintTaskRow, url: &str, wallet_add
             } else if decoded.contains("execution reverted") {
                 // Revert without data — real, but the reason is opaque.
                 let msg = format!("pre-flight: predicted revert at fire time — {decoded}");
-                set_status(task_id, "pending", None, Some(&msg));
+                record_preflight_warning(task_id, &msg);
                 wallet_store::log_activity(
                     "mint.preflight",
                     &format!("Mint #{task_id}: {msg}"),
@@ -2332,37 +2505,108 @@ async fn preflight_check(task_id: i64, task: &MintTaskRow, url: &str, wallet_add
     }
 }
 
-/// Process one pending/broadcasting task: sign + broadcast or re-poll receipt.
-pub async fn process_task(id: i64) -> AppResult<MintTaskRow> {
+/// Prep runs concurrently with the scheduler. A late RPC reply must never
+/// move a signing, broadcast or completed task back to the pending queue.
+fn record_preflight_warning(id: i64, msg: &str) {
+    let _ = crate::db::with_conn(|conn| {
+        conn.execute(
+            "UPDATE mint_tasks SET error=?1, updated_at=?2 WHERE id=?3 AND status='pending'",
+            rusqlite::params![chain::redact_urls_in(msg), crate::db::now_ms(), id],
+        )?;
+        Ok(())
+    });
+}
+
+/// Only the exact snapshot that was checked may change state. In particular,
+/// a late manual recheck cannot overwrite a mined receipt or a newer retry.
+fn apply_window_verdict(task: &MintTaskRow, verdict: Result<TxVerdict, String>) -> AppResult<MintTaskRow> {
+    let (status, winner, error, release) = match verdict {
+        Ok(TxVerdict::Superseded) => (
+            "failed", None, Some("nonce superseded on-chain — private tx dropped"), false,
+        ),
+        Ok(TxVerdict::Confirmed(hash)) => ("confirmed", Some(hash), None, false),
+        Ok(TxVerdict::Reverted(hash)) => ("failed", Some(hash), Some("reverted on-chain"), false),
+        _ if task.flashbots => (
+            "unconfirmed", None,
+            Some("No definitive Flashbots receipt. Check receipt manually before submitting another mint."),
+            false,
+        ),
+        Ok(TxVerdict::Safe) => (
+            "failed", None, Some("no RPC found this transaction after the polling window"), true,
+        ),
+        Ok(TxVerdict::Mempool) | Err(_) => (
+            "broadcasting", None, Some("still pending or unverified, watching receipts"), false,
+        ),
+    };
+    let changed = crate::db::with_conn(|conn| {
+        Ok(conn.execute(
+            "UPDATE mint_tasks SET status=?1, tx_hash=COALESCE(?2, tx_hash), error=?3,
+                    poll_attempts=CASE WHEN ?1='broadcasting' THEN 0 ELSE poll_attempts END,
+                    updated_at=?4
+              WHERE id=?5 AND status=?6 AND tx_hash IS ?7 AND updated_at=?8",
+            rusqlite::params![status, winner, error, crate::db::now_ms(),
+                task.id, task.status, task.tx_hash, task.updated_at],
+        )?)
+    })?;
+    if changed == 1 && release {
+        release_task_nonce(task.id);
+    }
+    get_task(task.id)
+}
+
+/// Keep the hash for auditing. Only the winner of the transition can release
+/// the reservation, and the failed row must never own it again.
+pub fn dismiss_private_task(id: i64, hash: &str, confirmed: bool) -> AppResult<MintTaskRow> {
+    let task = get_task(id)?;
+    if !confirmed || !task.flashbots || task.status != "unconfirmed"
+        || task.tx_hash.as_deref() != Some(hash) || hash.is_empty()
+    {
+        return Err(AppError::Invalid("confirm the current unconfirmed private send".into()));
+    }
+    crate::db::with_conn(|conn| {
+        let nonce: Option<u64> = conn.query_row(
+            "SELECT tx_nonce FROM mint_tasks WHERE id=?1", [id], |r| r.get(0),
+        )?;
+        let changed = conn.execute(
+            "UPDATE mint_tasks SET status='failed', tx_nonce=NULL, updated_at=?1,
+                    error='Private transaction manually marked dropped; inclusion remains possible'
+             WHERE id=?2 AND flashbots=1 AND status='unconfirmed' AND tx_hash=?3 AND updated_at=?4",
+            rusqlite::params![crate::db::now_ms(), id, hash, task.updated_at],
+        )?;
+        if changed != 1 {
+            return Err(AppError::Invalid("private send changed; refresh and review again".into()));
+        }
+        if let (Some(wallet), Some(nonce)) = (task.wallet_id, nonce) {
+            crate::nonce::release(wallet, task.chain_id, nonce);
+        }
+        Ok(())
+    })?;
+    get_task(id)
+}
+
+/// Read-only RPC check. This path never signs, bumps fees or enqueues work.
+pub async fn recheck_task(id: i64) -> AppResult<MintTaskRow> {
+    let task = get_task(id)?;
+    if !task.flashbots || task.status != "unconfirmed" || task.tx_hash.is_none() {
+        return Err(AppError::Invalid("only unconfirmed private sends can be rechecked".into()));
+    }
+    apply_window_verdict(&task, verify_stored_tx(&task).await)
+}
+
+async fn poll_broadcast(id: i64) -> AppResult<MintTaskRow> {
     let task = get_task(id)?;
     if task.status == "broadcasting" {
-        // Count every re-entry into the poller so a dropped transaction cannot
-        // pin the queue in `broadcasting` forever.
         let attempts = task.poll_attempts + 1;
-        let _ = crate::db::with_conn(|conn| {
+        if attempts > MAX_POLL_ATTEMPTS && task.tx_hash.is_some() {
+            return apply_window_verdict(&task, verify_stored_tx(&task).await);
+        }
+        crate::db::with_conn(|conn| {
             conn.execute(
-                "UPDATE mint_tasks SET poll_attempts=?1, updated_at=?2 WHERE id=?3",
+                "UPDATE mint_tasks SET poll_attempts=?1, updated_at=?2 WHERE id=?3 AND status='broadcasting'",
                 rusqlite::params![attempts, crate::db::now_ms(), id],
             )?;
             Ok(())
-        });
-        if attempts > MAX_POLL_ATTEMPTS {
-            // Nothing mined after ~20m: the nonce is either free (tx dropped)
-            // or consumed (it landed and we lost the receipt) — releasing is
-            // safe in both cases, the next reserve adopts the chain's count.
-            release_task_nonce(id);
-            crate::logging::warn(
-                "mint.poll",
-                &format!("Mint #{id}: gave up waiting for receipt of {:?}", task.tx_hash),
-            );
-            set_status(
-                id,
-                "failed",
-                task.tx_hash.as_deref(),
-                Some("no receipt after ~20m — tx dropped or RPC never saw it; re-enqueue if needed"),
-            );
-            return get_task(id);
-        }
+        })?;
         if let Some(hash) = task.tx_hash.clone() {
             let out = poll_receipt(id, &hash).await;
             // A full window with no verdict means the tx is stuck: replace it
@@ -2379,7 +2623,7 @@ pub async fn process_task(id: i64) -> AppResult<MintTaskRow> {
                         Ok(None) => {}
                         Err(e) => crate::logging::warn(
                             "mint.bump",
-                            &format!("Mint #{id}: bump error: {e}"),
+                            &format!("Mint #{id}: bump error: {}", redacted_error(e)),
                         ),
                     }
                 }
@@ -2392,7 +2636,71 @@ pub async fn process_task(id: i64) -> AppResult<MintTaskRow> {
         set_status(id, "failed", None, Some("broadcasting without tx_hash"));
         return get_task(id);
     }
-    if task.status != "pending" {
+    get_task(id)
+}
+
+fn finish_unsigned(task: &MintTaskRow, msg: String, retry: bool) -> AppResult<MintTaskRow> {
+    let id = task.id;
+    if retry && !crate::vault::is_unlocked()? {
+        return pause_unsigned(id);
+    }
+    let msg = chain::redact_urls_in(&msg);
+    // Transient transport/RPC errors get one immediate requeue so a single
+    // blip doesn't kill a scheduled FCFS task. Reverts/bad params still fail.
+    if retry && task.retry_until.is_none_or(|until| crate::db::now_ms() < until)
+        && task.auto_retries < 1 && is_transient_err(&msg) {
+        // Nothing was accepted (no stamp) — the retry re-signs from scratch.
+        release_task_nonce(id);
+        let now = crate::db::now_ms();
+        crate::db::with_conn(|conn| {
+            conn.execute(
+                "UPDATE mint_tasks SET status='pending', auto_retries=auto_retries+1, error=?1, updated_at=?2 WHERE id=?3",
+                rusqlite::params![msg.clone(), now, id],
+            )?;
+            Ok(())
+        })?;
+        wallet_store::log_activity(
+            "mint.retry",
+            &format!("Mint #{id} transient error, requeued once: {msg}"),
+            None,
+            true,
+        );
+        return get_task(id);
+    }
+    release_task_nonce(id);
+    set_status(id, "failed", None, Some(&msg));
+    crate::logging::error("mint", &format!("Mint #{id} failed: {msg}"));
+    wallet_store::log_activity(
+        "mint.failed",
+        &format!("Mint #{id} failed: {msg}"),
+        None,
+        false,
+    );
+    get_task(id)
+}
+
+fn pause_unsigned(id: i64) -> AppResult<MintTaskRow> {
+    release_task_nonce(id);
+    crate::db::with_conn(|conn| {
+        conn.execute(
+            "UPDATE mint_tasks SET status='pending', updated_at=?1
+             WHERE id=?2 AND status='signing' AND tx_hash IS NULL",
+            rusqlite::params![crate::db::now_ms(), id],
+        )?;
+        Ok(())
+    })?;
+    get_task(id)
+}
+
+/// A direct caller can also resume a broadcast. Background receipt workers
+/// call poll_broadcast alone, so a stale worker can never sign a pending row.
+pub async fn process_task(id: i64) -> AppResult<MintTaskRow> {
+    let task = get_task(id)?;
+    if task.status == "broadcasting" {
+        let Some(_guard) = ReceiptGuard::acquire(id) else { return Ok(task) };
+        return poll_broadcast(id).await;
+    }
+    if task.status != "pending" || !crate::vault::is_unlocked()? {
         return Ok(task);
     }
     // Not yet due for scheduled run.
@@ -2414,34 +2722,37 @@ pub async fn process_task(id: i64) -> AppResult<MintTaskRow> {
                 PriorStepFailed(i64),
             }
             let gate = crate::db::with_conn(|conn| {
+                use rusqlite::OptionalExtension;
                 let in_flight: Option<i64> = conn
                     .query_row(
                         "SELECT id FROM mint_tasks
                           WHERE kind = 'swap' AND wallet_id = ?1 AND chain_id = ?2
-                            AND id < ?3 AND status IN ('signing', 'broadcasting')
+                            AND id < ?3 AND status IN ('pending', 'signing', 'broadcasting')
                           LIMIT 1",
                         rusqlite::params![wid, task.chain_id, task.id],
                         |r| r.get(0),
                     )
-                    .ok();
+                    .optional()?;
                 if in_flight.is_some() {
                     return Ok(SwapGate::WaitForEarlier);
                 }
-                if let Some(ref req_id) = task.parameters {
-                    let prior_failed: Option<i64> = conn
-                        .query_row(
-                            "SELECT id FROM mint_tasks
-                              WHERE kind = 'swap' AND wallet_id = ?1 AND chain_id = ?2
-                                AND parameters = ?3 AND id < ?4
-                                AND status IN ('failed', 'canceled')
-                              LIMIT 1",
-                            rusqlite::params![wid, task.chain_id, req_id, task.id],
-                            |r| r.get(0),
-                        )
-                        .ok();
-                    if let Some(fid) = prior_failed {
-                        return Ok(SwapGate::PriorStepFailed(fid));
-                    }
+                // Relay may omit requestId. Atomic batches insert the single
+                // approval immediately before the swap/deposit in that case.
+                let prior_failed: Option<i64> = conn
+                    .query_row(
+                        "SELECT id FROM mint_tasks
+                          WHERE kind='swap' AND wallet_id=?1 AND chain_id=?2
+                            AND parameters IS ?3 AND id < ?4
+                            AND (?3 IS NOT NULL OR (id=?4-1 AND function_name LIKE '%:approve'
+                                AND (?5 LIKE '%:swap' OR ?5 LIKE '%:deposit')))
+                            AND status IN ('failed', 'canceled', 'cancelled')
+                          LIMIT 1",
+                        rusqlite::params![wid, task.chain_id, task.parameters, task.id, task.function_name],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(fid) = prior_failed {
+                    return Ok(SwapGate::PriorStepFailed(fid));
                 }
                 Ok(SwapGate::Ready)
             })?;
@@ -2459,6 +2770,9 @@ pub async fn process_task(id: i64) -> AppResult<MintTaskRow> {
         }
     }
 
+    if !crate::vault::is_unlocked()? {
+        return Ok(task);
+    }
     let claimed = crate::db::with_conn(|conn| {
         let now = crate::db::now_ms();
         let n = conn.execute(
@@ -2478,80 +2792,14 @@ pub async fn process_task(id: i64) -> AppResult<MintTaskRow> {
         tokio::time::sleep(std::time::Duration::from_millis(task.delay_ms as u64)).await;
     }
 
-    let fail = |msg: String| -> AppResult<MintTaskRow> {
-        let msg = chain::redact_urls_in(&msg);
-        // A persisted local tx hash means this tx may already sit in the
-        // mempool: requeueing to `pending` would re-sign with a fresh nonce
-        // and mint twice, and the first hash would be overwritten. Adjudicate
-        // the existing hash instead — only a deterministic node rejection
-        // (revert, insufficient funds, nonce too low) fails fast.
-        let stamped = crate::db::with_conn(|conn| {
-            let h: Option<String> =
-                conn.query_row("SELECT tx_hash FROM mint_tasks WHERE id=?1", [id], |r| {
-                    r.get(0)
-                })?;
-            Ok(h)
-        });
-        if let Ok(Some(hash)) = stamped {
-            if is_permanent_err(&msg) {
-                // Node rejected it — the nonce never entered a mempool.
-                release_task_nonce(id);
-                // set_status keeps the hash via COALESCE for audit/retry safety.
-                set_status(id, "failed", None, Some(&msg));
-                crate::logging::error("mint", &format!("Mint #{id} rejected: {msg}"));
-                wallet_store::log_activity(
-                    "mint.failed",
-                    &format!("Mint #{id} rejected: {msg} (tx {hash} was not accepted)"),
-                    None,
-                    false,
-                );
-            } else {
-                set_status(id, "broadcasting", None, Some(&msg));
-                wallet_store::log_activity(
-                    "mint.retry",
-                    &format!(
-                        "Mint #{id} send ambiguous ({msg}) — polling existing tx {hash} instead of re-signing"
-                    ),
-                    None,
-                    true,
-                );
-                spawn_receipt_poll(id);
-            }
-            return get_task(id);
-        }
-        // Transient transport/RPC errors get one immediate requeue so a single
-        // blip doesn't kill a scheduled FCFS task. Reverts/bad params still fail.
-        if task.auto_retries < 1 && is_transient_err(&msg) {
-            // Nothing was accepted (no stamp) — the retry re-signs from scratch.
-            release_task_nonce(id);
-            let now = crate::db::now_ms();
-            let _ = crate::db::with_conn(|conn| {
-                conn.execute(
-                    "UPDATE mint_tasks SET status='pending', auto_retries=auto_retries+1, error=?1, scheduled_at=NULL, updated_at=?2 WHERE id=?3",
-                    rusqlite::params![msg.clone(), now, id],
-                )?;
-                Ok(())
-            });
-            wallet_store::log_activity(
-                "mint.retry",
-                &format!("Mint #{id} transient error, requeued once: {msg}"),
-                None,
-                true,
-            );
-            return get_task(id);
-        }
-        release_task_nonce(id);
-        set_status(id, "failed", None, Some(&msg));
-        crate::logging::error("mint", &format!("Mint #{id} failed: {msg}"));
-        wallet_store::log_activity(
-            "mint.failed",
-            &format!("Mint #{id} failed: {msg}"),
-            None,
-            false,
-        );
-        get_task(id)
-    };
-
+    let fail = |msg| finish_unsigned(&task, msg, true);
+    let stop = |msg| finish_unsigned(&task, msg, false);
+    if task.mode == "execute" && task.retry_until.is_some_and(|d| crate::db::now_ms() >= d) {
+        return stop("war window expired before preflight".into());
+    }
+    if task.flashbots && task.chain_id != 1 {
+        return fail("Flashbots Protect requires Ethereum mainnet".into());
+    }
     let wallet_id = match task.wallet_id {
         Some(w) => w,
         None => return fail("task missing wallet_id".into()),
@@ -2610,9 +2858,12 @@ pub async fn process_task(id: i64) -> AppResult<MintTaskRow> {
         (task.contract.clone(), cd, v)
     };
 
-    let endpoints_raw = parse_rpc_list(&task, &chain_row.rpc_url);
-    let (primary, endpoints) =
-        pick_healthy_endpoint(&endpoints_raw, task.chain_id).await;
+    let mut endpoints = parse_rpc_list(&task, &chain_row.rpc_url);
+    let primary = match pick_healthy_endpoint(&endpoints, task.chain_id).await {
+        Ok(url) => url,
+        Err(e) => return fail(e.to_string()),
+    };
+    endpoints.sort_by_key(|url| url != &primary);
 
     let tx = serde_json::json!({
         "from": wallet.address,
@@ -2634,13 +2885,18 @@ pub async fn process_task(id: i64) -> AppResult<MintTaskRow> {
                 chain::eth_chain_id(url),
                 chain::rpc_call(url, "eth_call", serde_json::json!([tx, "latest"]))
             );
-            if let Ok(cid) = chk {
-                if cid != task.chain_id {
+            match chk {
+                Ok(cid) if cid == task.chain_id => {}
+                Ok(cid) => {
                     sim_err = Some(AppError::Rpc(format!(
                         "RPC chain mismatch on {}: endpoint is chain {cid}, task expects {}",
                         chain::redact_rpc(url),
                         task.chain_id
                     )));
+                    continue;
+                }
+                Err(e) => {
+                    sim_err = Some(e);
                     continue;
                 }
             }
@@ -2706,13 +2962,18 @@ pub async fn process_task(id: i64) -> AppResult<MintTaskRow> {
     // and concurrently with the nonce/fee round below, so when the drop opens
     // the signed tx is one send away — no serial RTT at T-0.
     let war_deadline = if task.mode == "execute" {
-        task.retry_until.filter(|d| crate::db::now_ms() < *d)
+        task.retry_until
     } else {
         None
     };
+    let (launch, planned_gas) = match launch_plan(&task) {
+        Ok(plan) => plan,
+        Err(msg) => return fail(msg),
+    };
     let war_handle: Option<tokio::task::JoinHandle<WarVerdict>> = war_deadline.map(|deadline| {
         let eps = endpoints.clone();
-        let probe_tx = tx.clone();
+        let mut probe_tx = tx.clone();
+        probe_tx["gas"] = serde_json::json!(format!("0x{:x}", planned_gas.unwrap_or(WAR_DEFAULT_GAS)));
         tokio::spawn(async move { wait_for_mint_ready(id, &eps, &probe_tx, deadline).await })
     });
 
@@ -2760,8 +3021,8 @@ pub async fn process_task(id: i64) -> AppResult<MintTaskRow> {
     // may already have taken this wallet's next nonce after our chain read.
     let override_nonce = match task.nonce_override.as_deref().map(str::trim) {
         Some(s) if !s.is_empty() => match s.parse::<u64>() {
-            Ok(v) => Some(v),
-            Err(_) => return fail(format!("bad nonce override: {s}")),
+            Ok(v) if i64::try_from(v).is_ok() => Some(v),
+            _ => return fail(format!("bad nonce override: {s}")),
         },
         _ => None,
     };
@@ -2779,16 +3040,8 @@ pub async fn process_task(id: i64) -> AppResult<MintTaskRow> {
     // certainly moved and the nonce/gas snapshot is re-read before signing.
     let nonce_read_at = crate::db::now_ms();
 
-    let gas = if let Some(gl) = &task.gas_limit {
-        match gl.parse::<u64>() {
-            Ok(v) => v,
-            Err(_) => return fail(format!("bad gas_limit: {gl}")),
-        }
-    } else if task.scheduled_at.is_some() && task.mode == "execute" {
-        // Scheduled fire: skip eth_estimateGas entirely. A revert before the
-        // stage opens would permanently fail the task, and the extra serial
-        // RTT loses FCFS races. 300k covers typical SeaDrop/SeaDropV2 mints.
-        300_000
+    let gas = if let Some(gl) = planned_gas {
+        gl
     } else {
         // Try eth_estimateGas across all endpoints before falling back.
         let mut gas_est: Option<u64> = None;
@@ -2800,7 +3053,7 @@ pub async fn process_task(id: i64) -> AppResult<MintTaskRow> {
                     break;
                 }
                 Err(e) => {
-                    let mut msg = format!("{url}: {}", decode_rpc_error(&e));
+                    let mut msg = format!("{}: {}", chain::redact_rpc(url), decode_rpc_error(&e));
                     if msg.contains("without a readable reason") {
                         if let Some(hint) =
                             diagnose_empty_revert(&endpoints, &tx_target, &calldata).await
@@ -2828,7 +3081,7 @@ pub async fn process_task(id: i64) -> AppResult<MintTaskRow> {
                     &format!(
                         "estimateGas failed on all endpoints, using 300k default: {}",
                         last_est_err
-                            .map(|e| e.to_string())
+                            .map(redacted_error)
                             .unwrap_or_else(|| "unknown".into())
                     ),
                     None,
@@ -2839,7 +3092,7 @@ pub async fn process_task(id: i64) -> AppResult<MintTaskRow> {
         }
     };
 
-    let auto_mult = auto_fee_multiplier_pct(task.scheduled_at.is_some() && task.mode == "execute");
+    let auto_mult = auto_fee_multiplier_pct(launch);
     // Snapshot taken in the same round as the nonce; re-query only if it failed.
     let mut observed_gas_price: u128 = if need_gas_price {
         match gas_price_prefetch {
@@ -2857,16 +3110,12 @@ pub async fn process_task(id: i64) -> AppResult<MintTaskRow> {
     // The probe has been running since before the nonce round; this is the
     // only place the task waits on it. Terminal/expired verdicts stop the war
     // here — nothing was signed or sent, so `fail` hands the nonce back.
+    let mut fire_deadline = None;
     if let Some(handle) = war_handle {
-        let verdict = match handle.await {
-            Ok(v) => v,
-            // The probe task panicked: never lose the drop over bookkeeping.
-            Err(_) => WarVerdict::Ready,
-        };
-        match verdict {
-            WarVerdict::Ready => {}
-            WarVerdict::Terminal(msg) => return fail(msg),
-            WarVerdict::Expired(msg) => return fail(msg),
+        match handle.await {
+            Ok(WarVerdict::Ready(deadline)) => fire_deadline = Some(deadline),
+            Ok(WarVerdict::Terminal(msg) | WarVerdict::Expired(msg)) => return stop(msg),
+            Err(_) => return stop("war probe stopped unexpectedly".into()),
         }
         // Held long enough that the chain moved under us (a NotActive wake or
         // a slow open): refresh nonce and gas before signing.
@@ -2900,7 +3149,7 @@ pub async fn process_task(id: i64) -> AppResult<MintTaskRow> {
                     // Refresh failed: keep the held reservation untouched.
                     crate::logging::warn(
                         "mint.war",
-                        &format!("Mint #{id}: post-wait nonce refresh failed ({e}); using held nonce {nonce}"),
+                        &format!("Mint #{id}: post-wait nonce refresh failed ({}); using held nonce {nonce}", redacted_error(e)),
                     );
                 }
             }
@@ -2945,14 +3194,22 @@ pub async fn process_task(id: i64) -> AppResult<MintTaskRow> {
     // above is only the eth_call/eth_estimateGas payload and must not carry
     // non-standard fee keys.
 
+    let sequencer_url: Option<String> = match sequencer_handle {
+        Some(h) => h.await.ok().flatten(),
+        None => None,
+    };
     let signer = match (|| -> AppResult<_> {
         let (nonce_bytes, ct) = wallet_store::key_material(wallet_id)?;
         crate::wallet::load_signer(&nonce_bytes, &ct)
     })() {
         Ok(s) => s,
+        Err(AppError::VaultLocked) => return pause_unsigned(id),
         Err(e) => return fail(format!("load signer: {e}")),
     };
 
+    if fire_deadline.is_some_and(|d| crate::db::now_ms() >= d) {
+        return stop("war window expired before signing".into());
+    }
     let signed = match sign_eip1559(
         &signer,
         SignParams {
@@ -2973,33 +3230,16 @@ pub async fn process_task(id: i64) -> AppResult<MintTaskRow> {
     // Persist the locally-computed tx hash BEFORE any broadcast attempt. If the
     // app crashes mid-send, recovery re-polls this hash instead of re-signing
     // with a fresh nonce (which could double-mint).
-    let local_hash = {
-        let raw = match hex::decode(signed.trim_start_matches("0x")) {
-            Ok(r) => r,
-            Err(_) => return fail("internal: signed tx not hex".into()),
-        };
-        format!("0x{}", hex::encode(alloy::primitives::keccak256(&raw)))
-    };
-    set_status(id, "broadcasting", Some(&local_hash), None);
+    let local_hash = chain::signed_tx_hash(&signed)?;
+    if !crate::vault::is_unlocked()? {
+        return pause_unsigned(id);
+    }
+    let send_guard = ReceiptGuard::acquire(id)
+        .ok_or_else(|| AppError::Other("receipt check still in progress".into()))?;
+    record_broadcast(id, &local_hash, nonce)?;
 
-    let sequencer_url: Option<String> = match sequencer_handle {
-        Some(h) => h.await.ok().flatten(),
-        None => None,
-    };
     let send_targets: Vec<String> = match task.mode.as_str() {
         "spam" | "sweep" => endpoints,
-        _ if task.flashbots => {
-            // Flashbots path first (MEV-protected), public RPC as fallback.
-            let mut v: Vec<String> = endpoints
-                .iter()
-                .filter(|u| u.contains("flashbots"))
-                .cloned()
-                .collect();
-            if !v.contains(&primary) {
-                v.push(primary.clone());
-            }
-            v
-        }
         // Plain execute walks the endpoint list in order: a transient primary
         // rejection (429/503/timeout) previously killed the launch because the
         // fallbacks were only used for nonce/estimation, never for the send.
@@ -3016,87 +3256,105 @@ pub async fn process_task(id: i64) -> AppResult<MintTaskRow> {
         }
     };
 
-    let mut first_hash: Option<String> = None;
-    let mut last_err: Option<String> = None;
+    let mut evidence = BroadcastEvidence::default();
     let gap_ms = inter_send_gap_ms(&task.mode, task.delay_ms);
-
     for (i, url) in send_targets.iter().enumerate() {
-        if task.mode == "sweep" && first_hash.is_some() {
-            // Sweep stops at first success (sequential fallback).
-            break;
-        }
-        // Plain execute also stops at the first acceptance — the remaining
-        // entries are fallbacks for rejected sends, not extra broadcasts.
-        // Spam keeps blasting every endpoint; flashbots+primary multi-broadcast.
-        if task.mode == "execute" && !task.flashbots && first_hash.is_some() {
-            break;
-        }
         if gap_ms > 0 && i > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(gap_ms)).await;
         }
-        match chain::send_raw_transaction(url, &signed).await {
-            Ok(hash) => {
-                if first_hash.is_none() {
-                    first_hash = Some(hash.clone());
-                    set_status(id, "broadcasting", Some(&hash), None);
-                    wallet_store::log_activity(
-                        "mint.broadcast",
-                        &format!(
-                            "Mint #{id} broadcast {hash} via {}",
-                            chain::redact_rpc(url)
-                        ),
-                        None,
-                        true,
-                    );
-                } else {
-                    wallet_store::log_activity(
-                        "mint.broadcast",
-                        &format!("Mint #{id} also sent via {}", chain::redact_rpc(url)),
-                        None,
-                        true,
-                    );
-                }
-            }
-            Err(e) => {
-                let es = e.to_string().to_ascii_lowercase();
-                // Re-sending an identical signed tx is idempotent: a node that
-                // already has it answers "already known", which is proof of a
-                // successful broadcast (the ack was just lost).
-                if es.contains("already known")
-                    || es.contains("known transaction")
-                    || es.contains("already exists")
-                {
-                    if first_hash.is_none() {
-                        first_hash = Some(local_hash.clone());
-                        set_status(id, "broadcasting", Some(&local_hash), None);
-                        wallet_store::log_activity(
-                            "mint.broadcast",
-                            &format!(
-                                "Mint #{id} accepted {local_hash} (already known via {})",
-                                chain::redact_rpc(url)
-                            ),
-                            None,
-                            true,
-                        );
-                    }
-                } else {
-                    last_err = Some(chain::redact_urls_in(&format!("{url}: {e}")));
-                }
+        let result = chain::send_raw_transaction(url, &signed).await;
+        if evidence.observe(result) {
+            wallet_store::log_activity(
+                "mint.broadcast",
+                &format!("Mint #{id} accepted {local_hash} via {}", chain::redact_rpc(url)),
+                None,
+                true,
+            );
+            if task.mode != "spam" {
+                break;
             }
         }
-        // Spam: keep blasting remaining endpoints even after success.
-        // Execute: flashbots+fallback targets handled by loop size.
+    }
+    let row = evidence.finish(id, &local_hash)?;
+    drop(send_guard);
+    if row.status == "broadcasting" {
+        spawn_receipt_poll(id);
+    }
+    Ok(row)
+}
+
+fn already_known(msg: &str) -> bool {
+    let msg = msg.to_ascii_lowercase();
+    ["already known", "already imported", "already exists", "already in mempool",
+     "already in the mempool", "already in pool", "already in the pool"]
+        .iter().any(|phrase| msg.contains(phrase))
+        || msg.match_indices("known transaction").any(|(at, _)| {
+            !msg[..at].ends_with(|c: char| c.is_ascii_alphanumeric())
+        })
+}
+
+#[derive(Default)]
+struct BroadcastEvidence {
+    accepted: bool,
+    ambiguous: Option<String>,
+    rejected: Option<String>,
+}
+
+impl BroadcastEvidence {
+    /// Accumulate evidence across endpoints. Once an acknowledgement might
+    /// have been lost, a later rejection cannot prove the tx did not land.
+    fn observe(&mut self, result: AppResult<String>) -> bool {
+        if let Err(e) = result {
+            let msg = redacted_error(e);
+            if !already_known(&msg) {
+                let lower = msg.to_ascii_lowercase();
+                if is_permanent_err(&msg)
+                    && !lower.contains("nonce too low")
+                    && !lower.contains("replacement transaction underpriced")
+                {
+                    self.rejected = Some(msg);
+                } else {
+                    self.ambiguous.get_or_insert(msg);
+                }
+                return false;
+            }
+        }
+        self.accepted = true;
+        true
     }
 
-    if first_hash.is_some() {
-        // Detach the receipt poll: returning now releases the run guard so the
-        // next scheduler tick can process new mints immediately.
-        spawn_receipt_poll(id);
+    fn finish(self, id: i64, hash: &str) -> AppResult<MintTaskRow> {
+        if self.accepted {
+            return get_task(id);
+        }
+        let (status, reason) = match (self.ambiguous, self.rejected) {
+            (Some(msg), _) => ("broadcasting", msg),
+            (None, Some(msg)) => ("failed", msg),
+            (None, None) => ("broadcasting", "no RPC acknowledgement".into()),
+        };
+        let changed = crate::db::with_conn(|conn| {
+            Ok(conn.execute(
+                "UPDATE mint_tasks SET status=?1, error=?2, updated_at=?3
+                 WHERE id=?4 AND status='broadcasting' AND tx_hash=?5",
+                rusqlite::params![status, reason, crate::db::now_ms(), id, hash],
+            )?)
+        })?;
+        if changed == 1 {
+            if status == "failed" {
+                release_task_nonce(id);
+                let msg = format!("Mint #{id} rejected {hash}: {reason}");
+                crate::logging::error("mint", &msg);
+                wallet_store::log_activity("mint.failed", &msg, None, false);
+            } else {
+                wallet_store::log_activity(
+                    "mint.poll",
+                    &format!("Mint #{id} send ambiguous ({reason}), polling existing tx {hash}"),
+                    None,
+                    true,
+                );
+            }
+        }
         get_task(id)
-    } else {
-        // set_status keeps the pre-broadcast local hash via COALESCE for audit.
-        let msg = last_err.unwrap_or_else(|| "no rpc endpoint accepted tx".into());
-        fail(format!("send: {msg}"))
     }
 }
 
@@ -3106,8 +3364,7 @@ async fn poll_receipt(id: i64, hash: &str) -> AppResult<MintTaskRow> {
     let chain_row = match chains.into_iter().find(|c| c.chain_id == task.chain_id) {
         Some(c) => c,
         None => {
-            set_status(id, "failed", Some(hash), Some("chain missing for receipt poll"));
-            return get_task(id);
+            return Err(AppError::NotFound("chain missing for receipt poll".into()));
         }
     };
     // Rotate across every endpoint, not just the first: one dead provider must
@@ -3115,95 +3372,28 @@ async fn poll_receipt(id: i64, hash: &str) -> AppResult<MintTaskRow> {
     // node that accepted it. Both the current and the replaced hash are checked
     // — either one can be the one that mines (same nonce, so never both).
     let endpoints = parse_rpc_list(&task, &chain_row.rpc_url);
-    let prev = task.prev_tx_hash.clone();
+    let hashes = attempt_hashes(&task)?;
+    if endpoints.is_empty() {
+        set_status(id, "broadcasting", Some(hash), Some("no RPC endpoint available for receipt poll"));
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        return get_task(id);
+    }
     let mut start = 0usize;
     let mut consecutive_errs = 0u32;
-    for pass in 0..15 {
+    for _ in 0..15 {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        // Adjudicate a phantom hash once, ~10s in: when no right-chain endpoint
-        // even knows the tx, the send was never accepted anywhere — polling
-        // would otherwise stall the wallet's queue for the full ~20m window.
-        // Flashbots sends are exempt: private bundles are invisible to public
-        // eth_getTransactionByHash.
-        if pass == 4 && !task.flashbots {
-            let mut probe_answered = false;
-            let mut probe_known = false;
-            for url in &endpoints {
-                // Bounded probes: a dead endpoint must not stretch the "10s"
-                // check by its full timeout+retry chain.
-                let cid = match tokio::time::timeout(
-                    std::time::Duration::from_secs(6),
-                    chain::eth_chain_id(url),
-                )
-                .await
-                {
-                    Ok(Ok(cid)) => Some(cid),
-                    _ => None,
-                };
-                let Some(cid) = cid else { continue };
-                if cid != task.chain_id {
-                    continue;
-                }
-                let mut probe_hashes: Vec<&str> = vec![hash];
-                if let Some(p) = prev.as_deref() {
-                    if p != hash {
-                        probe_hashes.push(p);
-                    }
-                }
-                for h in &probe_hashes {
-                    let probe = tokio::time::timeout(
-                        std::time::Duration::from_secs(6),
-                        chain::rpc_call(
-                            url,
-                            "eth_getTransactionByHash",
-                            serde_json::json!([h]),
-                        ),
-                    )
-                    .await;
-                    if let Ok(Ok(v)) = probe {
-                        probe_answered = true;
-                        if v.get("result").map(|r| !r.is_null()).unwrap_or(false) {
-                            probe_known = true;
-                            break;
-                        }
-                    }
-                }
-                if probe_known {
-                    break;
-                }
-            }
-            if probe_answered && !probe_known {
-                release_task_nonce(id);
-                let msg = "tx unknown to every endpoint ~10s after broadcast — the send was never accepted; re-enqueue to retry";
-                set_status(id, "failed", Some(hash), Some(msg));
-                crate::logging::warn("mint.poll", &format!("Mint #{id}: {msg}"));
-                wallet_store::log_activity(
-                    "mint.failed",
-                    &format!("Mint #{id}: {msg}"),
-                    None,
-                    false,
-                );
-                return get_task(id);
-            }
-        }
         let mut answered = false;
-        for k in 0..endpoints.len().max(1) {
-            let url = &endpoints[(start + k) % endpoints.len().max(1)];
+        for k in 0..endpoints.len() {
+            let url = &endpoints[(start + k) % endpoints.len()];
             let mut endpoint_ok = false;
-            let mut hashes: Vec<&str> = vec![hash];
-            if let Some(p) = prev.as_deref() {
-                if p != hash {
-                    hashes.push(p);
-                }
-            }
-            for h in &hashes {
+            for h in hashes.iter().map(String::as_str) {
                 match chain::get_receipt(url, h).await {
                     Ok(Some(receipt)) => {
                         let status = receipt
                             .get("status")
                             .and_then(|s| s.as_str())
                             .unwrap_or("0x1");
-                        let which = if *h == hash { "" } else { " (fee-bumped tx)" };
+                        let which = if h == hash { "" } else { " (earlier or replacement tx)" };
                         if status == "0x1" {
                             set_status(id, "confirmed", Some(h), None);
                             wallet_store::log_activity(
@@ -3217,39 +3407,12 @@ async fn poll_receipt(id: i64, hash: &str) -> AppResult<MintTaskRow> {
                             &task.mode,
                             task.retry_until,
                             crate::db::now_ms(),
-                        ) {
-                            // Early fire on a no-mempool chain: the sequencer
-                            // executed the tx before the drop opened and it
-                            // reverted (SeaDrop NotActive) — the launch is NOT
-                            // lost while the war window is open. The reverted tx
-                            // consumed its nonce, so it is NOT released; the
-                            // task re-arms and the next fire re-probes and sends
-                            // the moment the contract would accept. A terminal
-                            // revert (sold out, caps) is classified by the probe
-                            // on that next fire and stops the loop there.
-                            let _ = crate::db::with_conn(|conn| {
-                                conn.execute(
-                                    "UPDATE mint_tasks SET status='pending', tx_hash=NULL, prev_tx_hash=NULL, tx_nonce=NULL, poll_attempts=0, bump_count=0, error=?1, updated_at=?2 WHERE id=?3",
-                                    rusqlite::params![
-                                        format!("reverted before the drop opened (tx {h}) — re-armed to fire at open"),
-                                        crate::db::now_ms(),
-                                        id
-                                    ],
-                                )?;
-                                Ok(())
-                            });
-                            crate::logging::warn(
-                                "mint.war",
-                                &format!(
-                                    "Mint #{id}: tx {h} reverted before the drop opened — re-armed"
-                                ),
-                            );
-                            wallet_store::log_activity(
-                                "mint.war",
-                                &format!("Mint #{id}: reverted before the drop opened — re-armed to fire at open (tx {h})"),
-                                None,
-                                true,
-                            );
+                        ) && crate::db::with_conn(|conn| {
+                            rearm_reverted(conn, id, h, crate::db::now_ms())
+                        })? {
+                            let note = format!("Mint #{id}: tx {h} reverted on-chain — re-armed");
+                            crate::logging::warn("mint.war", &note);
+                            wallet_store::log_activity("mint.war", &note, None, true);
                         } else {
                             set_status(id, "failed", Some(h), Some("reverted on-chain"));
                             crate::logging::error("mint", &format!("Mint #{id} reverted {h}"));
@@ -3310,7 +3473,7 @@ const MAX_BUMPS: i64 = 3;
 fn bumped_fee(original: u128, steps: i64) -> u128 {
     let mut fee = original;
     for _ in 0..steps.max(0) {
-        fee = fee.saturating_mul(11) / 10;
+        fee = fee.saturating_add(fee.div_ceil(10));
     }
     fee.min(original.saturating_mul(3))
         .max(original.saturating_add(1))
@@ -3325,7 +3488,48 @@ struct FetchedTx {
     value: u128,
     to: String,
     data: String,
-}/// Quantity field off a transaction object. Mainstream nodes hex-encode these
+}
+
+impl FetchedTx {
+    fn sign_with_fees(
+        &self,
+        signer: &alloy::signers::local::PrivateKeySigner,
+        chain_id: u64,
+        max_fee: u128,
+        tip: u128,
+    ) -> AppResult<String> {
+        sign_eip1559(signer, SignParams {
+            to: &self.to,
+            data_hex: &self.data,
+            value: self.value,
+            gas_limit: self.gas,
+            nonce: self.nonce,
+            chain_id,
+            max_fee,
+            tip,
+        })
+    }
+
+    fn replacement(
+        &self,
+        signer: &alloy::signers::local::PrivateKeySigner,
+        chain_id: u64,
+        expected_hash: &str,
+    ) -> AppResult<String> {
+        // Reproduce our deterministic signature locally. No RPC-supplied
+        // payload can be broadcast unless it reproduces the persisted hash.
+        let original = self.sign_with_fees(signer, chain_id, self.max_fee, self.tip)?;
+        if !chain::signed_tx_hash(&original)?.eq_ignore_ascii_case(expected_hash) {
+            return Err(AppError::Rpc("fee bump: original transaction hash mismatch".into()));
+        }
+        // The fetched fees already include any earlier bumps.
+        let max_fee = bumped_fee(self.max_fee, 1);
+        let tip = bumped_fee(self.tip, 1).min(max_fee);
+        self.sign_with_fees(signer, chain_id, max_fee, tip)
+    }
+}
+
+/// Quantity field off a transaction object. Mainstream nodes hex-encode these
 /// (`"0x…"`); a few gateways send decimal strings. The old generic helper
 /// parsed hex digits with `T::from_str` (decimal-only), so `"0x12"` read as 12
 /// and anything containing a hex letter failed — silently disabling fee bumps.
@@ -3379,8 +3583,14 @@ async fn fetch_tx_for_bump(endpoints: &[String], hash: &str) -> Option<FetchedTx
 /// and rebroadcast. Because both versions share the nonce, at most one can ever
 /// mine — a bump can replace a stuck mint, never double it.
 async fn bump_stuck_tx(id: i64) -> AppResult<Option<String>> {
+    if !crate::vault::is_unlocked()? {
+        return Ok(None);
+    }
     let task = get_task(id)?;
-    if task.status != "broadcasting" || task.bump_count >= MAX_BUMPS {
+    if task.status != "broadcasting" || task.bump_count >= MAX_BUMPS
+        || (task.flashbots && task.chain_id != 1)
+        || task.max_fee_gwei.is_some() || task.priority_fee_gwei.is_some()
+    {
         return Ok(None);
     }
     let Some(old_hash) = task.tx_hash.clone() else {
@@ -3399,11 +3609,6 @@ async fn bump_stuck_tx(id: i64) -> AppResult<Option<String>> {
         return Ok(None);
     };
     let steps = task.bump_count + 1;
-    let max_fee = bumped_fee(orig.max_fee, steps);
-    let mut tip = bumped_fee(orig.tip, steps);
-    if tip > max_fee {
-        tip = max_fee;
-    }
 
     let Some(wallet_id) = task.wallet_id else {
         return Ok(None);
@@ -3413,28 +3618,14 @@ async fn bump_stuck_tx(id: i64) -> AppResult<Option<String>> {
         crate::wallet::load_signer(&nb, &ct)
     })()?;
 
-    let signed = sign_eip1559(
-        &signer,
-        SignParams {
-            to: &orig.to,
-            data_hex: &orig.data,
-            value: orig.value,
-            gas_limit: orig.gas,
-            nonce: orig.nonce,
-            chain_id: task.chain_id as u64,
-            max_fee,
-            tip,
-        },
-    )?;
-    let new_hash = {
-        let raw = hex::decode(signed.trim_start_matches("0x"))
-            .map_err(|_| AppError::Rpc("bump: signed tx not hex".into()))?;
-        format!("0x{}", hex::encode(alloy::primitives::keccak256(&raw)))
-    };
+    let signed = orig.replacement(&signer, task.chain_id as u64, &old_hash)?;
+    let new_hash = chain::signed_tx_hash(&signed)?;
     if new_hash == old_hash {
         return Ok(None); // identical fees — nothing to replace
     }
 
+    // Poll this candidate even if the application stops before the RPC reply.
+    remember_replacement(&task, &new_hash)?;
     let mut accepted = false;
     let mut last_err: Option<String> = None;
     for url in &endpoints {
@@ -3444,11 +3635,7 @@ async fn bump_stuck_tx(id: i64) -> AppResult<Option<String>> {
                 break;
             }
             Err(e) => {
-                let s = e.to_string().to_ascii_lowercase();
-                if s.contains("already known")
-                    || s.contains("known transaction")
-                    || s.contains("already exists")
-                {
+                if already_known(&e.to_string()) {
                     accepted = true;
                     break;
                 }
@@ -3591,10 +3778,11 @@ type LaunchResult = (Vec<i64>, Vec<tokio::task::JoinHandle<Vec<MintTaskRow>>>);
 /// resume detached receipt polls. Returns the broadcasting ids and the lanes
 /// the caller may await (or drop to detach).
 fn launch_lanes() -> AppResult<LaunchResult> {
+    let unlocked = crate::vault::is_unlocked()?;
     let (pending, broadcasting): (Vec<(i64, Option<i64>)>, Vec<i64>) = crate::db::with_conn(|conn| {
         let mut pending = Vec::new();
         let mut broadcasting = Vec::new();
-        {
+        if unlocked {
             let mut stmt = conn
                 .prepare("SELECT id, wallet_id FROM mint_tasks WHERE status = 'pending' ORDER BY id")?;
             let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -3633,11 +3821,22 @@ fn launch_lanes() -> AppResult<LaunchResult> {
                 match process_task(id).await {
                     Ok(t) => out.push(t),
                     Err(e) => {
-                        release_task_nonce(id);
+                        let e = redacted_error(e);
                         crate::logging::error("mint", &format!("Mint #{id} error: {e}"));
-                        set_status(id, "failed", None, Some(&e.to_string()));
+                        // A failure after the durable stamp must leave recovery
+                        // in charge of the already-signed transaction.
+                        let failed = crate::db::with_conn(|conn| {
+                            Ok(conn.execute(
+                                "UPDATE mint_tasks SET status='failed', error=?1, updated_at=?2
+                                 WHERE id=?3 AND status IN ('pending','signing') AND tx_hash IS NULL",
+                                rusqlite::params![e, crate::db::now_ms(), id],
+                            )? == 1)
+                        }).unwrap_or(false);
+                        if failed {
+                            release_task_nonce(id);
+                        }
                         wallet_store::log_activity(
-                            "mint.failed",
+                            if failed { "mint.failed" } else { "mint.warn" },
                             &format!("Mint #{id} error: {e}"),
                             None,
                             false,
@@ -3663,10 +3862,23 @@ fn launch_lanes() -> AppResult<LaunchResult> {
 pub fn recover_stale_tasks() {
     let _ = crate::db::with_conn(|conn| {
         conn.execute(
-            "UPDATE mint_tasks SET status='pending', error='recovered from interrupted run', updated_at=?1
+            "UPDATE mint_tasks SET status=CASE WHEN tx_hash IS NULL THEN 'pending' ELSE 'broadcasting' END,
+                    error='recovered from interrupted run', updated_at=?1
              WHERE status='signing'",
             [crate::db::now_ms()],
         )?;
+        // A public pending count cannot account for private submissions.
+        // Seed their reservations before the scheduler and fund runners start.
+        let mut stmt = conn.prepare(
+            "SELECT wallet_id, chain_id, tx_nonce FROM mint_tasks
+             WHERE flashbots=1 AND status IN ('broadcasting','unconfirmed')
+               AND wallet_id IS NOT NULL AND tx_hash IS NOT NULL AND tx_nonce >= 0",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, u64>(2)?)))?;
+        for row in rows {
+            let (wallet, chain, nonce) = row?;
+            crate::nonce::reserve(wallet, chain, nonce, Some(nonce));
+        }
         Ok(())
     });
 }
@@ -3696,11 +3908,404 @@ mod tests {
         // +10% per step over the original, strictly above it, capped at 3x.
         assert_eq!(bumped_fee(100, 1), 110);
         assert_eq!(bumped_fee(100, 2), 121);
-        assert_eq!(bumped_fee(100, 3), 133);
+        assert_eq!(bumped_fee(100, 3), 134);
+        assert_eq!(bumped_fee(101, 1), 112);
+        assert_eq!(bumped_fee(u128::MAX - 1, 1), u128::MAX);
         assert!(bumped_fee(100, 0) > 100); // never equal — nodes reject that
         assert_eq!(bumped_fee(1_000_000, 20), 3_000_000); // capped at 3x
         assert_eq!(bumped_fee(1, 1), 2); // rounding cannot hand back the original
         assert_eq!(bumped_fee(0, 1), 1);
+    }
+
+    #[test]
+    fn fee_bump_must_reproduce_the_locally_signed_transaction() {
+        let signer = alloy::signers::local::PrivateKeySigner::random();
+        let mut tx = FetchedTx {
+            nonce: 3, max_fee: 100, tip: 10, gas: 100_000, value: 25,
+            to: "0x0000000000000000000000000000000000000001".into(),
+            data: "0xabcdef01".into(),
+        };
+        let signed = tx.sign_with_fees(&signer, 1, 100, 10).unwrap();
+        let hash = chain::signed_tx_hash(&signed).unwrap();
+        let replacement = tx.replacement(&signer, 1, &hash).unwrap();
+        assert_eq!(replacement, tx.sign_with_fees(&signer, 1, 110, 11).unwrap());
+        assert!(tx.replacement(&signer, 8453, &hash).is_err());
+        tx.value += 1;
+        assert!(tx.replacement(&signer, 1, &hash).is_err());
+        tx.value -= 1;
+        tx.data = "0x".into();
+        assert!(tx.replacement(&signer, 1, &hash).is_err());
+    }
+
+    #[tokio::test]
+    async fn missing_endpoints_returns_an_error_instead_of_panicking() {
+        assert!(pick_healthy_endpoint(&[], 1).await.is_err());
+    }
+
+    #[test]
+    fn locked_scheduler_keeps_pending_and_skips_signing() {
+        let _guard = serial_guard();
+        fresh_db("locked_scheduler");
+        ensure_unlocked();
+        let id = crate::db::with_conn(|conn| {
+            conn.execute("INSERT INTO mint_tasks(chain_id,contract,created_at,updated_at,status)
+                          VALUES (1,'test',0,0,'pending')", [])?;
+            Ok(conn.last_insert_rowid())
+        }).unwrap();
+        crate::vault::lock().unwrap();
+        assert_eq!(count_runnable().unwrap(), 0);
+        assert!(launch_lanes().unwrap().1.is_empty());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        assert_eq!(rt.block_on(process_task(id)).unwrap().status, "pending");
+        set_status(id, "signing", None, None);
+        assert_eq!(pause_unsigned(id).unwrap().status, "pending");
+        set_status(id, "broadcasting", Some("0xabc"), None);
+        assert_eq!(count_runnable().unwrap(), 1);
+        assert!(rt.block_on(bump_stuck_tx(id)).unwrap().is_none());
+        ensure_unlocked();
+    }
+
+    #[test]
+    fn retry_cannot_release_a_reassigned_nonce_or_keep_stale_hashes() {
+        let _guard = serial_guard();
+        fresh_db("release_once");
+        let task = stamped_task(81155, false);
+        release_task_nonce(task.id);
+        assert_eq!(crate::nonce::reserve(81155, 1, 7, None), 7);
+        release_task_nonce(task.id);
+        set_status(task.id, "failed", None, None);
+        assert!(reset_verified_task(&get_task(task.id).unwrap(), true).unwrap());
+        assert!(attempt_hashes(&get_task(task.id).unwrap()).unwrap().is_empty());
+        assert_eq!(crate::nonce::reserve(81155, 1, 7, None), 8);
+        crate::nonce::reset_for_tests(81155, 1);
+    }
+
+    #[test]
+    fn reset_verified_task_clears_war_rearms_and_tx_hashes() {
+        let _guard = serial_guard();
+        fresh_db("reset_war_rearms");
+        let task = stamped_task(81156, false);
+        remember_replacement(&task, "0xrep1").unwrap();
+        crate::db::with_conn(|conn| {
+            conn.execute(
+                "UPDATE mint_tasks
+                    SET status='failed', bump_count=2, poll_attempts=5,
+                        auto_retries=3, war_rearms=?1
+                  WHERE id=?2",
+                rusqlite::params![WAR_MAX_REARMS, task.id],
+            )?;
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM mint_tx_hashes WHERE task_id=?1",
+                [task.id],
+                |r| r.get(0),
+            )?;
+            assert_eq!(count, 2);
+            Ok(())
+        }).unwrap();
+        assert!(reset_verified_task(&get_task(task.id).unwrap(), false).unwrap());
+        crate::db::with_conn(|conn| {
+            let row: (String, i64, Option<i64>, i64, i64, i64) = conn.query_row(
+                "SELECT status, bump_count, tx_nonce, poll_attempts, auto_retries, war_rearms
+                   FROM mint_tasks WHERE id=?1",
+                [task.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )?;
+            assert_eq!(row, ("pending".into(), 0, None, 0, 0, 0));
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM mint_tx_hashes WHERE task_id=?1",
+                [task.id],
+                |r| r.get(0),
+            )?;
+            assert_eq!(count, 0);
+            Ok(())
+        }).unwrap();
+        crate::nonce::reset_for_tests(81156, 1);
+    }
+
+    #[test]
+    fn drafts_are_case_insensitive_and_legacy_duplicates_promote_once() {
+        let _guard = serial_guard();
+        fresh_db("draft_duplicate");
+        ensure_unlocked();
+        let wallet = wallet_store::create_wallet("draft_duplicate", None).unwrap();
+        let mut args = EnqueueArgs {
+            wallet_id: wallet.id, chain_id: 1, quantity: 1,
+            contract: format!("0x{}", "Ab".repeat(20)),
+            function_name: Some("mint()".into()), ..Default::default()
+        };
+        let first = enqueue_draft(args.clone()).unwrap();
+        args.contract.make_ascii_lowercase();
+        assert_eq!(first.contract, args.contract);
+        assert!(enqueue_draft(args.clone()).is_err());
+        assert!(enqueue(args.clone()).is_err());
+        args.contract = format!("0x{}", "cd".repeat(20));
+        let second = enqueue_draft(args).unwrap();
+        crate::db::with_conn(|conn| {
+            conn.execute("UPDATE mint_tasks SET contract=upper(?1) WHERE id=?2",
+                         rusqlite::params![first.contract, second.id])?;
+            Ok(())
+        }).unwrap();
+        assert!(promote_task(second.id).is_err());
+        assert_eq!(promote_all_drafts().unwrap(), 1);
+        assert_eq!(get_task(first.id).unwrap().status, "pending");
+        assert_eq!(promote_all_drafts().unwrap(), 0);
+        assert!(promote_task(second.id).is_err());
+    }
+
+    fn stamped_task(wallet: i64, private: bool) -> MintTaskRow {
+        let id = crate::db::with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO mint_tasks(chain_id,contract,created_at,updated_at,status,wallet_id,flashbots)
+                 VALUES (1,'test',0,0,'signing',?1,?2)", rusqlite::params![wallet, private],
+            )?;
+            Ok(conn.last_insert_rowid())
+        }).unwrap();
+        crate::nonce::reset_for_tests(wallet, 1);
+        let nonce = crate::nonce::reserve(wallet, 1, 7, None);
+        record_broadcast(id, "0xoriginal", nonce).unwrap();
+        get_task(id).unwrap()
+    }
+
+    #[test]
+    fn ambiguous_send_survives_later_rejection_and_keeps_nonce() {
+        let _guard = serial_guard();
+        fresh_db("ambiguous");
+        for rejection in ["nonce too low", "replacement transaction underpriced", "insufficient funds"] {
+            for replies in [["timeout", rejection], [rejection, "timeout"]] {
+                let task = stamped_task(81001, false);
+                let mut evidence = BroadcastEvidence::default();
+                for msg in replies {
+                    assert!(!evidence.observe(Err(AppError::Rpc(msg.into()))));
+                }
+                let row = evidence.finish(task.id, "0xoriginal").unwrap();
+                assert_eq!(row.status, "broadcasting");
+                assert_eq!(row.tx_hash, task.tx_hash);
+                assert_eq!(crate::nonce::reserve(81001, 1, 7, None), 8);
+            }
+        }
+        let task = stamped_task(81001, false);
+        let mut evidence = BroadcastEvidence::default();
+        evidence.observe(Err(AppError::Rpc("insufficient funds".into())));
+        evidence.observe(Err(AppError::Rpc("intrinsic gas too low".into())));
+        assert_eq!(evidence.finish(task.id, "0xoriginal").unwrap().status, "failed");
+        assert_eq!(crate::nonce::reserve(81001, 1, 7, None), 7);
+        crate::nonce::reset_for_tests(81001, 1);
+    }
+
+    #[test]
+    fn duplicate_notifications_are_acceptances_but_unknown_is_not() {
+        assert!(!already_known("unknown transaction"));
+        for reply in ["already imported", "Already in mempool", "already in the mempool",
+                      "already known", "known transaction: 0x123", "already exists"] {
+            let mut evidence = BroadcastEvidence::default();
+            evidence.observe(Err(AppError::Rpc("timeout".into())));
+            assert!(evidence.observe(Err(AppError::Rpc(reply.into()))));
+            evidence.observe(Err(AppError::Rpc("insufficient funds".into())));
+            assert!(evidence.accepted);
+        }
+    }
+
+    #[test]
+    fn rpc_errors_are_sanitized_before_and_after_activity_persistence() {
+        let _guard = serial_guard();
+        fresh_db("redaction");
+        let raw = "timeout (Https://user:PRIVATE@node.test/v2/KEY1?token=KEY2)";
+        let msg = redacted_error(AppError::Rpc(raw.into()));
+        assert!(msg.contains("https://node.test/..."));
+        assert!(!msg.contains("PRIVATE") && !msg.contains("KEY"));
+        let task = stamped_task(81002, false);
+        let mut evidence = BroadcastEvidence::default();
+        evidence.observe(Err(AppError::Rpc(raw.into())));
+        let row = evidence.finish(task.id, "0xoriginal").unwrap();
+        assert_eq!(row.error.as_deref(), Some(msg.as_str()));
+        wallet_store::log_activity("test.redaction", raw, Some(raw), false);
+        for kind in ["mint.poll", "test.redaction"] {
+            let rows = crate::commands::activity::activity_list(Some(1), Some(kind.into())).unwrap();
+            assert_eq!(rows.len(), 1);
+            let stored = serde_json::to_string(&rows[0]).unwrap();
+            assert!(stored.contains("https://node.test/..."));
+            assert!(!stored.contains("PRIVATE") && !stored.contains("KEY"));
+        }
+        crate::nonce::reset_for_tests(81002, 1);
+    }
+
+    #[test]
+    fn private_supersession_needs_strictly_advanced_mined_nonce() {
+        for value in ["0x6", "0x7", "0x+8", "8", "0x10000000000000000"] {
+            assert!(!mined_nonce_advanced(&serde_json::json!({"result":value}), 7));
+        }
+        assert!(mined_nonce_advanced(&serde_json::json!({"result":"0x8"}), 7));
+        let _guard = serial_guard();
+        fresh_db("superseded_private");
+        let task = stamped_task(81031, true);
+        let review = apply_window_verdict(&task, Err("timeout".into())).unwrap();
+        let row = apply_window_verdict(&review, Ok(TxVerdict::Superseded)).unwrap();
+        assert_eq!(row.status, "failed");
+        assert!(row.error.unwrap().contains("nonce superseded"));
+        assert_eq!(crate::nonce::reserve(81031, 1, 7, None), 8);
+        crate::nonce::reset_for_tests(81031, 1);
+    }
+
+    #[test]
+    fn private_dismiss_requires_snapshot_confirmation_and_releases_once() {
+        let _guard = serial_guard();
+        fresh_db("dismiss_private");
+        let task = stamped_task(81032, true);
+        assert!(dismiss_private_task(task.id, "0xoriginal", true).is_err());
+        let review = apply_window_verdict(&task, Err("timeout".into())).unwrap();
+        assert!(dismiss_private_task(task.id, "0xoriginal", false).is_err());
+        assert!(dismiss_private_task(task.id, "0xother", true).is_err());
+        let row = dismiss_private_task(task.id, "0xoriginal", true).unwrap();
+        assert_eq!(row.status, "failed");
+        assert_eq!(row.tx_hash, task.tx_hash);
+        assert_eq!(crate::nonce::reserve(81032, 1, 7, None), 7);
+        assert!(dismiss_private_task(task.id, "0xoriginal", true).is_err());
+        let late = apply_window_verdict(&review, Err("late".into())).unwrap();
+        assert_eq!(late.status, "failed");
+        assert_eq!(crate::nonce::reserve(81032, 1, 7, None), 8);
+        crate::nonce::reset_for_tests(81032, 1);
+    }
+
+    #[test]
+    fn private_timeout_stops_automatic_work_and_allows_only_receipt_checks() {
+        let _guard = serial_guard();
+        fresh_db("private_timeout");
+        let task = stamped_task(81003, true);
+        crate::db::with_conn(|conn| {
+            conn.execute("UPDATE mint_tasks SET poll_attempts=?1 WHERE id=?2",
+                rusqlite::params![MAX_POLL_ATTEMPTS, task.id])?;
+            Ok(())
+        }).unwrap();
+        let row = apply_window_verdict(&task, Err("unavailable".into())).unwrap();
+        assert_eq!(row.status, "unconfirmed");
+        assert_eq!(row.poll_attempts, MAX_POLL_ATTEMPTS);
+        assert_eq!(row.tx_hash, task.tx_hash);
+        assert_eq!(count_runnable().unwrap(), 0);
+        assert!(cancel_task(row.id).is_err());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        assert!(rt.block_on(retry_task(row.id)).is_err());
+        assert_eq!(rt.block_on(poll_broadcast(row.id)).unwrap().status, "unconfirmed");
+        assert_eq!(crate::nonce::reserve(81003, 1, 7, None), 8);
+        crate::nonce::reset_for_tests(81003, 1);
+        recover_stale_tasks();
+        assert_eq!(crate::nonce::reserve(81003, 1, 7, None), 8);
+        let pending = apply_window_verdict(&row, Ok(TxVerdict::Mempool)).unwrap();
+        assert_eq!(pending.status, "unconfirmed");
+        let mined = apply_window_verdict(&pending, Ok(TxVerdict::Confirmed("0xoriginal".into()))).unwrap();
+        assert_eq!(mined.status, "confirmed");
+        let late = apply_window_verdict(&pending, Err("timeout".into())).unwrap();
+        assert_eq!(late.status, "confirmed");
+        crate::nonce::reset_for_tests(81003, 1);
+    }
+
+    #[test]
+    fn exhausted_private_window_ends_even_if_chain_is_unavailable() {
+        let _guard = serial_guard();
+        fresh_db("private_unavailable");
+        let task = stamped_task(81005, true);
+        crate::db::with_conn(|conn| {
+            conn.execute(
+                "UPDATE mint_tasks SET chain_id=-1, poll_attempts=?1 WHERE id=?2",
+                rusqlite::params![MAX_POLL_ATTEMPTS, task.id],
+            )?;
+            Ok(())
+        }).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let row = rt.block_on(process_task(task.id)).unwrap();
+        assert_eq!(row.status, "unconfirmed");
+        assert_eq!(count_runnable().unwrap(), 0);
+        let checked = rt.block_on(recheck_task(task.id)).unwrap();
+        assert_eq!(checked.status, "unconfirmed");
+        assert_eq!(checked.tx_hash, task.tx_hash);
+        assert_eq!(checked.poll_attempts, MAX_POLL_ATTEMPTS);
+        assert_eq!(count_runnable().unwrap(), 0);
+        crate::nonce::reset_for_tests(81005, 1);
+    }
+
+    #[test]
+    fn mined_original_wins_over_mempool_replacement_after_window() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let _guard = serial_guard();
+        fresh_db("mined_original");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        for (status, expected) in [("0x1", "confirmed"), ("0x0", "failed")] {
+            let original = stamped_task(81004, false);
+            remember_replacement(&original, "0xnew").unwrap();
+            set_status(original.id, "broadcasting", Some("0xnew"), None);
+            let task = get_task(original.id).unwrap();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                // The replacement is still in this node's pool. The mined
+                // original exists only in mint_tx_hashes, not prev_tx_hash.
+                for result in [
+                    serde_json::json!("0x1"), serde_json::Value::Null,
+                    serde_json::json!({"hash":"0xnew"}),
+                    serde_json::json!({"transactionHash":"0xoriginal", "status":status}),
+                ] {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut reader = BufReader::new(&stream);
+                    let mut size = 0;
+                    for line in reader.by_ref().lines() {
+                        let line = line.unwrap();
+                        if line.is_empty() { break; }
+                        if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            size = n.trim().parse().unwrap();
+                        }
+                    }
+                    reader.read_exact(&mut vec![0; size]).unwrap();
+                    let body = serde_json::json!({"jsonrpc":"2.0","id":1,"result":result}).to_string();
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                }
+            });
+            let verdict = rt.block_on(verify_endpoints(&task, &[url]));
+            let row = apply_window_verdict(&task, verdict).unwrap();
+            assert_eq!(row.status, expected);
+            assert_eq!(row.tx_hash, original.tx_hash);
+            server.join().unwrap();
+        }
+        crate::nonce::reset_for_tests(81004, 1);
+    }
+
+    #[test]
+    fn broadcast_stamp_requires_a_live_claim_and_survives_recovery() {
+        let _guard = serial_guard();
+        fresh_db("broadcast_stamp");
+        let id = crate::db::with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO mint_tasks(chain_id,contract,created_at,updated_at,status)
+                 VALUES (1,'test',0,0,'signing')", [],
+            )?;
+            Ok(conn.last_insert_rowid())
+        }).unwrap();
+        record_broadcast(id, "0xabc", 7).unwrap();
+        record_preflight_warning(id, "late error");
+        assert_eq!(get_task(id).unwrap().status, "broadcasting");
+        assert!(get_task(id).unwrap().error.is_none());
+        assert!(record_broadcast(id, "0xdef", 8).is_err());
+        crate::db::with_conn(|conn| {
+            let nonce: i64 = conn.query_row(
+                "SELECT tx_nonce FROM mint_tasks WHERE id=?1", [id], |r| r.get(0),
+            )?;
+            assert_eq!(nonce, 7);
+            conn.execute("UPDATE mint_tasks SET status='signing' WHERE id=?1", [id])?;
+            Ok(())
+        }).unwrap();
+        recover_stale_tasks();
+        let resumed = get_task(id).unwrap();
+        assert_eq!(resumed.status, "broadcasting");
+        assert_eq!(resumed.tx_hash.as_deref(), Some("0xabc"));
+        remember_replacement(&resumed, "0xdef").unwrap();
+        remember_replacement(&resumed, "0x123").unwrap();
+        let hashes = attempt_hashes(&resumed).unwrap();
+        assert_eq!(hashes.len(), 3);
+        assert!(hashes.contains(&"0xdef".into()));
+        set_status(id, "failed", Some("0x123"), None);
+        assert!(!reset_verified_task(&resumed, false).unwrap());
+        assert!(reset_verified_task(&get_task(id).unwrap(), false).unwrap());
+        set_status(id, "signing", None, None);
+        record_broadcast(id, "0x456", 8).unwrap();
+        assert_eq!(attempt_hashes(&get_task(id).unwrap()).unwrap(), ["0x456"]);
     }
 
     // ── War window helpers ──────────────────────────────────────────────────
@@ -3725,6 +4330,34 @@ mod tests {
     }
 
     #[test]
+    fn transient_launch_retry_keeps_schedule_and_expiry_never_requeues() {
+        let _guard = serial_guard();
+        fresh_db("launch_retry");
+        ensure_unlocked();
+        let deadline = crate::db::now_ms() + 60_000;
+        let id = crate::db::with_conn(|conn| {
+            conn.execute("INSERT INTO mint_tasks(chain_id,contract,created_at,updated_at,status,scheduled_at,retry_until)
+                          VALUES (1,'test',0,0,'signing',123,?1)", [deadline])?;
+            Ok(conn.last_insert_rowid())
+        }).unwrap();
+        let t = finish_unsigned(&get_task(id).unwrap(), "HTTP 503".into(), true).unwrap();
+        assert_eq!(t.status, "pending");
+        assert_eq!(t.scheduled_at, Some(123));
+        assert_eq!(launch_plan(&t).unwrap(), (true, Some(WAR_DEFAULT_GAS)));
+        assert_eq!(auto_fee_multiplier_pct(launch_plan(&t).unwrap().0), 250);
+        crate::db::with_conn(|conn| {
+            conn.execute("UPDATE mint_tasks SET status='signing', auto_retries=0, scheduled_at=NULL,
+                          gas_limit='500001' WHERE id=?1", [id])?;
+            Ok(())
+        }).unwrap();
+        let task = get_task(id).unwrap();
+        assert_eq!(launch_plan(&task).unwrap(), (true, Some(500001)));
+        let stopped = finish_unsigned(&task, "HTTP 503 — war window elapsed".into(), false).unwrap();
+        assert_eq!(stopped.status, "failed");
+        assert_eq!(stopped.auto_retries, 0);
+    }
+
+    #[test]
     fn default_retry_until_only_shapes_scheduled_execute() {
         assert_eq!(
             default_retry_until("execute", Some(1_000), None),
@@ -3738,6 +4371,43 @@ mod tests {
         assert_eq!(default_retry_until("simulate", Some(1_000), None), None);
         // Explicit values are ignored for non-execute modes — no window there.
         assert_eq!(default_retry_until("simulate", Some(1_000), Some(9_999)), None);
+    }
+
+    #[test]
+    fn malformed_revert_data_is_bounded() {
+        assert!(selector_and_words("0x1234567é").is_none());
+        for data in [
+            format!("08c379a0{:064x}{:064x}", 32, usize::MAX),
+            format!("08c379a0{:064x}{:064x}", 32, usize::MAX / 2),
+            format!("08c379a0{}é{}", "0".repeat(63), "0".repeat(64)),
+        ] {
+            assert!(matches!(classify_error_string(&data), ProbeVerdict::NotYet { .. }));
+        }
+    }
+
+    #[test]
+    fn reverted_war_rearm_persists_cap_backoff_and_nonce_reset() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::db::schema::SCHEMA).unwrap();
+        conn.execute_batch(
+            "INSERT INTO mint_tasks(id, chain_id, contract, status, created_at, updated_at,
+              nonce_override, tx_nonce, retry_until)
+             VALUES (1, 1, 'mock', 'broadcasting', 0, 0, '12', 12, 100000);",
+        ).unwrap();
+        assert!(!rearm_reverted(&conn, 1, "tx", 100000 - WAR_BACKOFF_MS).unwrap());
+        for i in 1..=WAR_MAX_REARMS {
+            let now = i * WAR_BACKOFF_MS;
+            assert!(rearm_reverted(&conn, 1, "tx", now).unwrap());
+            let ok: bool = conn.query_row(
+                "SELECT status='pending' AND nonce_override IS NULL AND tx_nonce IS NULL
+                 AND scheduled_at=?1 AND war_rearms=?2 FROM mint_tasks WHERE id=1",
+                rusqlite::params![now + WAR_BACKOFF_MS, i],
+                |r| r.get(0),
+            ).unwrap();
+            assert!(ok);
+            conn.execute("UPDATE mint_tasks SET status='broadcasting'", []).unwrap();
+        }
+        assert!(!rearm_reverted(&conn, 1, "tx", 10000).unwrap());
     }
 
     #[test]
@@ -4435,6 +5105,12 @@ mod tests {
         };
 
         let first = enqueue(common.clone()).expect("first enqueue");
+        let different = EnqueueArgs {
+            calldata: Some("0xdeadbeef".into()),
+            ..common.clone()
+        };
+        assert!(enqueue_batch(vec![different, common.clone()], "pending", "mint").is_err());
+        assert_eq!(list_tasks().unwrap().len(), 1, "partial batch leaked into queue");
         let err = enqueue(common.clone()).expect_err("duplicate must be rejected");
         assert!(
             err.to_string().contains("already queued"),
@@ -4493,18 +5169,14 @@ mod tests {
             .unwrap_or(w2.id);
 
         let chains = crate::chain::list_chains().unwrap();
-        let base = chains
-            .iter()
-            .find(|c| c.chain_id == 8453)
-            .cloned()
-            .expect("base chain seeded");
-        assert!(!base.rpc_url.is_empty());
+        let ethereum = chains.iter().find(|c| c.chain_id == 1).expect("ethereum chain seeded");
+        assert!(!ethereum.rpc_url.is_empty());
 
         // 1) Function + params, multi-wallet fan-out, full gas/fee/nonce/delay fields
         let now = crate::db::now_ms();
         let future = now + 3_600_000; // 1h — must stay pending on run
         let common = EnqueueArgs {
-            chain_id: base.chain_id,
+            chain_id: ethereum.chain_id,
             contract: "0x0000000000000000000000000000000000000001".into(),
             quantity: 2,
             value_wei: Some("1000000000000000".into()),
@@ -4512,7 +5184,7 @@ mod tests {
             is_hex: false,
             parameters: Some("{address}; 2".into()),
             calldata: None,
-            rpc_endpoints: Some(vec![base.rpc_url.clone(), "https://example.invalid/rpc".into()]),
+            rpc_endpoints: Some(vec![ethereum.rpc_url.clone(), "https://example.invalid/flashbots".into()]),
             flashbots: true,
             gas_limit: Some("250000".into()),
             max_fee_gwei: Some("1.5".into()),
@@ -4524,7 +5196,9 @@ mod tests {
             ..Default::default()
         };
 
+        assert!(enqueue(EnqueueArgs { chain_id: 8453, wallet_id: wa, ..common.clone() }).is_err());
         let t1 = enqueue(EnqueueArgs { wallet_id: wa, ..common.clone() }).unwrap();
+        assert_eq!(parse_rpc_list(&t1, &ethereum.rpc_url), [FLASHBOTS_RPC]);
         let t2 = enqueue(EnqueueArgs { wallet_id: wb, ..common.clone() }).unwrap();
         assert_ne!(t1.id, t2.id);
         assert_eq!(t1.status, "pending");
@@ -4834,6 +5508,21 @@ mod tests {
             "swap step 2 must wait while step 1 is broadcasting"
         );
 
+        for request in [Some("0xreq_barrier"), None] {
+            crate::db::with_conn(|conn| {
+                conn.execute(
+                    "UPDATE mint_tasks SET status='pending', parameters=?1 WHERE id IN (?2,?3)",
+                    rusqlite::params![request, swap_approve.id, swap_exec.id],
+                )?;
+                Ok(())
+            }).unwrap();
+            cancel_task(swap_approve.id).unwrap();
+            assert_eq!(get_task(swap_approve.id).unwrap().status, "canceled");
+            let blocked = rt.block_on(process_task(swap_exec.id)).unwrap();
+            assert_eq!(blocked.status, "failed");
+            assert!(blocked.error.unwrap_or_default().contains("prior swap step"));
+        }
+        set_status(swap_exec.id, "pending", None, None);
         // If step 1 fails, paired step 2 fails cleanly instead of sending unapproved tx.
         set_status(swap_approve.id, "failed", None, Some("reverted"));
         let failed = rt.block_on(process_task(swap_exec.id)).unwrap();

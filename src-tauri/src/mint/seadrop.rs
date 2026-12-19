@@ -188,6 +188,16 @@ pub fn encode_mint_public(nft_contract: &str, fee_recipient: &str, quantity: i64
     ))
 }
 
+fn mint_value(
+    price: alloy::primitives::U256, quantity: u64, remaining: Option<u64>,
+) -> AppResult<alloy::primitives::U256> {
+    if let Some(left) = remaining.filter(|&left| left < quantity) {
+        return Err(AppError::Invalid(format!("supply exhausted: {left} left for {quantity} requested")));
+    }
+    price.checked_mul(alloy::primitives::U256::from(quantity))
+        .ok_or_else(|| AppError::Invalid("mint value exceeds uint256".into()))
+}
+
 /// Build a local public-mint plan from on-chain SeaDrop state (no OpenSea API).
 pub async fn build_public_mint_plan(
     rpc: &str,
@@ -225,25 +235,17 @@ pub async fn build_public_mint_plan(
         .mint_price_wei
         .parse::<alloy::primitives::U256>()
         .map_err(|_| AppError::Invalid("bad mint price".into()))?;
-    let value = price * alloy::primitives::U256::from(quantity as u64);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    let live = now >= drop.start_time && now < drop.end_time;
+    let live = crate::chain::eligibility::public_drop_live(&drop, now);
 
     // Preflight: minted/cap live in the proxy's storage, never the impl's.
     let total_supply = read_u64(rpc, nft, SEL_TOTAL_SUPPLY).await;
     let max_supply = read_u64(rpc, nft, SEL_MAX_SUPPLY).await.filter(|m| *m > 0);
     let remaining = remaining_supply(total_supply, max_supply);
-    if let Some(left) = remaining {
-        if (left as i64) < quantity {
-            return Err(AppError::Invalid(format!(
-                "supply exhausted: {left} left of {} minted — quantity {quantity} would revert",
-                total_supply.unwrap_or(0)
-            )));
-        }
-    }
+    let value = mint_value(price, quantity as u64, remaining)?;
 
     let calldata = encode_mint_public(nft, &fee_recipient, quantity)?;
     Ok(SeaDropPlan {
@@ -303,6 +305,14 @@ mod tests {
     fn format_eth_small() {
         let v = alloy::primitives::U256::from(5_000_000_000_000_000u64);
         assert_eq!(format_eth(v), "0.005");
+    }
+
+    #[test]
+    fn open_edition_supply_and_price_are_checked_without_wrapping() {
+        use alloy::primitives::U256;
+        assert_eq!(mint_value(U256::from(7), 2, Some(u64::MAX)).unwrap(), U256::from(14));
+        assert!(mint_value(U256::MAX, 2, None).is_err());
+        assert!(mint_value(U256::ZERO, 2, Some(1)).is_err());
     }
 
     #[test]

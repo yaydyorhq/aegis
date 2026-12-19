@@ -214,6 +214,9 @@ pub(crate) fn sum_net_flows(payloads: &[String]) -> (f64, i64) {
             Ok(v) => v,
             Err(_) => continue,
         };
+        if !v.get("native_symbol").and_then(|s| s.as_str()).is_some_and(|s| s.eq_ignore_ascii_case("ETH")) {
+            continue;
+        }
         if let Some(s) = v.get("net_native_flow").and_then(|x| x.as_str()) {
             if let Some(f) = parse_flow(s) {
                 total += f;
@@ -252,6 +255,23 @@ fn summarize_collection(r: &crate::collection_pnl::CollectionPnlResult) -> Portf
     }
 }
 
+const MINT_COUNT: &str = "SELECT COUNT(*) FROM mint_tasks WHERE kind='mint'
+    AND status IN ('pending','signing','broadcasting')";
+
+fn latest_payloads(conn: &rusqlite::Connection) -> AppResult<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT payload FROM pnl_scans WHERE id IN (
+            SELECT id FROM (
+                SELECT id, ROW_NUMBER() OVER (
+                    PARTITION BY wallet_id, chain_id ORDER BY scanned_at DESC, id DESC
+                ) AS rank FROM pnl_scans
+            ) WHERE rank=1
+        )",
+    )?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
 #[tauri::command]
 pub fn stats_overview() -> AppResult<StatsOverview> {
     // DB work first (with_conn holds a global mutex — no nested calls inside).
@@ -268,27 +288,12 @@ pub fn stats_overview() -> AppResult<StatsOverview> {
             stmt.query_row([], |r| r.get(0))?
         };
         // Latest scan per (wallet, chain) — one payload per pair.
-        let mut payloads: Vec<String> = Vec::new();
-        {
-            let mut stmt = conn.prepare(
-                "SELECT p.payload FROM pnl_scans p
-                 JOIN (SELECT wallet_id, chain_id, MAX(scanned_at) AS m
-                       FROM pnl_scans GROUP BY wallet_id, chain_id) x
-                   ON p.wallet_id = x.wallet_id AND p.chain_id = x.chain_id
-                  AND p.scanned_at = x.m",
-            )?;
-            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-            for row in rows {
-                payloads.push(row?);
-            }
-        }
+        let payloads = latest_payloads(conn)?;
 
         Ok((
             (
                 count("SELECT COUNT(*) FROM wallets")?,
-                count(
-                    "SELECT COUNT(*) FROM mint_tasks WHERE status IN ('pending','signing','broadcasting')",
-                )?,
+                count(MINT_COUNT)?,
                 count("SELECT COUNT(*) FROM chains WHERE enabled = 1")?,
                 count("SELECT COUNT(*) FROM eligibility_checks")?,
                 count("SELECT COUNT(*) FROM activity")?,
@@ -391,17 +396,30 @@ mod tests {
     #[test]
     fn sum_flows_skips_null_and_legacy() {
         let payloads = vec![
-            r#"{"net_native_flow":"+1.5"}"#.to_string(),
-            r#"{"net_native_flow":"-0.5"}"#.to_string(),
+            r#"{"native_symbol":"ETH","net_native_flow":"+1.5"}"#.to_string(),
+            r#"{"native_symbol":"ETH","net_native_flow":"-0.5"}"#.to_string(),
             r#"{"balance_wei":"0x99","chain_id":4663,"window_blocks":50000}"#.to_string(),
-            r#"{"net_native_flow":null}"#.to_string(),
-            r#"{"net_native_flow":"-0.25"}"#.to_string(),
+            r#"{"native_symbol":"ETH","net_native_flow":null}"#.to_string(),
+            r#"{"native_symbol":"ETH","net_native_flow":"-0.25"}"#.to_string(),
+            r#"{"native_symbol":"BNB","net_native_flow":"25"}"#.to_string(),
+            r#"{"net_native_flow":"15"}"#.to_string(),
             "not json".to_string(),
         ];
         let (total, n) = sum_net_flows(&payloads);
         assert_eq!(n, 3);
         assert!((total - 0.75).abs() < 1e-9);
         assert_eq!(fmt_eth(total), "0.75");
+    }
+
+    #[test]
+    fn stats_count_only_active_mints_and_break_scan_ties_by_id() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE mint_tasks(kind, status);
+            INSERT INTO mint_tasks VALUES ('mint','pending'),('mint','failed'),('swap','signing');
+            CREATE TABLE pnl_scans(id, wallet_id, chain_id, scanned_at, payload);
+            INSERT INTO pnl_scans VALUES (1,2,3,4,'old'),(2,2,3,4,'new'),(3,2,3,1,'older');").unwrap();
+        assert_eq!(conn.query_row(MINT_COUNT, [], |r| r.get::<_,i64>(0)).unwrap(), 1);
+        assert_eq!(latest_payloads(&conn).unwrap(), vec!["new"]);
     }
 
     #[test]

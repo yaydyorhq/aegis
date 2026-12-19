@@ -1,7 +1,7 @@
 use crate::credentials::KeyPool;
 use crate::error::{AppError, AppResult};
 use crate::wallet;
-use alloy::primitives::Address;
+use alloy::primitives::{Address, U256};
 use alloy::signers::SignerSync;
 use reqwest::cookie::Jar;
 use reqwest::header::{ACCEPT, ORIGIN, REFERER};
@@ -526,6 +526,16 @@ fn build_client(jar: Arc<Jar>) -> AppResult<reqwest::Client> {
         .map_err(|_| os_err("http client"))
 }
 
+fn fresh_session() -> AppResult<(reqwest::Client, Arc<Jar>)> {
+    let jar = Arc::new(Jar::default());
+    Ok((build_client(jar.clone())?, jar))
+}
+
+fn uses_api_key(url: &Url) -> bool {
+    url.scheme() == "https" && url.host_str() == Some("api.opensea.io")
+        && url.port_or_known_default() == Some(443) && url.path().starts_with("/api/")
+}
+
 fn retry_after_secs(resp: &reqwest::Response) -> Option<u64> {
     resp.headers()
         .get(reqwest::header::RETRY_AFTER)?
@@ -546,8 +556,7 @@ fn is_auth_error(e: &AppError) -> bool {
 
 impl OpenSeaClient {
     pub fn new() -> AppResult<Self> {
-        let jar = Arc::new(Jar::default());
-        let client = build_client(jar.clone())?;
+        let (client, jar) = fresh_session()?;
         Ok(Self {
             client,
             jar,
@@ -567,12 +576,10 @@ impl OpenSeaClient {
             let mut attempt_req = req
                 .try_clone()
                 .ok_or_else(|| os_err("request body not cloneable"))?;
-            let current = self
-                .pool
-                .current()
-                .map(|e| (e.id, e.key.as_str().to_string()));
-            if let Some((_, key)) = &current {
-                let value = reqwest::header::HeaderValue::from_str(key)
+            attempt_req.headers_mut().remove("X-API-KEY");
+            let current = if uses_api_key(req.url()) { self.pool.current() } else { None };
+            if let Some(entry) = current {
+                let value = reqwest::header::HeaderValue::from_str(entry.key.as_str())
                     .map_err(|_| os_err("invalid api key header"))?;
                 attempt_req.headers_mut().insert("X-API-KEY", value);
             }
@@ -600,20 +607,17 @@ impl OpenSeaClient {
             }
 
             let key_retryable = matches!(status, 401 | 403 | 429);
-            if key_retryable && self.pool.len() > 1 && attempt + 1 < max_attempts {
-                if let Some((id, _)) = &current {
-                    self.pool.mark_error(*id, &format!("HTTP {status}"));
+            if let Some(entry) = current {
+                if key_retryable && self.pool.len() > 1 && attempt + 1 < max_attempts {
+                    self.pool.mark_error(entry.id, &format!("HTTP {status}"));
+                    self.pool.rotate();
+                    attempt += 1;
+                    continue;
                 }
-                self.pool.rotate();
-                attempt += 1;
-                continue;
-            }
-
-            if resp.status().is_success() {
-                if let Some((id, _)) = &current {
-                    self.pool.mark_used(*id);
+                if resp.status().is_success() {
+                    self.pool.mark_used(entry.id);
+                    self.pool.rotate();
                 }
-                self.pool.rotate();
             }
             return Ok(resp);
         }
@@ -829,6 +833,8 @@ impl OpenSeaClient {
             self.jar = jar;
             return Ok(());
         }
+        // The previous wallet's cached client still owns its original cookie jar.
+        (self.client, self.jar) = fresh_session()?;
         let (nonce_ct, ct) = crate::wallet_store::key_material(wallet_id)?;
         let signer = wallet::load_signer(&nonce_ct, &ct)?;
         if signer.address() != *wallet {
@@ -1149,7 +1155,7 @@ impl OpenSeaClient {
             .unwrap_or(0);
         let eligible_stages: Vec<&StageAssessment> = stages
             .iter()
-            .filter(|s| s.is_eligible.unwrap_or(false))
+            .filter(|s| eligible(s))
             .collect();
         let is_open = |s: &&StageAssessment| {
             s.starts_at_ms.map(|t| t <= now_ms).unwrap_or(true)
@@ -1191,13 +1197,13 @@ impl OpenSeaClient {
             return Err(os_err(hint));
         }
 
-        let stage = pick_eligible_stage(&stages)
+        let stage = pick_stage_at(&stages, now_ms)
             .ok_or_else(|| os_err("no eligible OpenSea stage for this wallet"))?
             .clone();
         let action = self
             .fetch_mint_action(resolved, wallet, quantity, token_id)
             .await?;
-        validate_mint_action(
+        let value_u256 = validate_mint_action(
             &action,
             resolved,
             wallet,
@@ -1206,19 +1212,29 @@ impl OpenSeaClient {
             quantity,
             network,
         )?;
-        let value_u256 = alloy::primitives::U256::from_str_radix(
-            action.value_wei.trim_start_matches("0x"),
-            if action.value_wei.starts_with("0x") {
-                16
-            } else {
-                10
-            },
-        )
-        .map_err(|_| os_err("bad mint action value"))?;
+        if stage.stage_type == "PUBLIC_SALE" {
+            let id = i64::try_from(network).map_err(|_| os_err("invalid network"))?;
+            let chain = crate::chain::list_chains()?.into_iter().find(|c| c.chain_id == id)
+                .ok_or_else(|| os_err("missing public mint chain"))?;
+            let mut verified = false;
+            for rpc in crate::chain::rpc_candidates(id, &chain.rpc_url) {
+                if !matches!(crate::chain::eth_chain_id(&rpc).await, Ok(cid) if cid == id) {
+                    continue;
+                }
+                if let Ok(drop) = crate::mint::seadrop::fetch_public_drop(&rpc, &resolved.address).await {
+                    check_mint_price(parse_mint_value(&drop.mint_price_wei)?, quantity, value_u256)?;
+                    verified = true;
+                    break;
+                }
+            }
+            if !verified {
+                return Err(os_err("cannot verify public mint price on-chain"));
+            }
+        }
         Ok(OpenSeaMintPlan {
             to: action.to,
             calldata: action.calldata,
-            value_wei: action.value_wei,
+            value_wei: value_u256.to_string(),
             value_eth: crate::mint::seadrop::format_eth(value_u256),
             quantity: i64::try_from(quantity).unwrap_or(1),
             stage_type: stage.stage_type,
@@ -1345,13 +1361,33 @@ fn decode_mint_action(data: MintActionQueryData) -> AppResult<MintActionTx> {
             serde_json::Value::Number(n) => Some(n.to_string()),
             _ => None,
         })
-        .unwrap_or_else(|| "0".into());
+        .ok_or_else(|| os_err("missing mint action value"))?;
     Ok(MintActionTx {
         to: to.to_checksum(None),
         calldata,
         value_wei,
         network_id,
     })
+}
+
+fn parse_mint_value(raw: &str) -> AppResult<U256> {
+    let (digits, radix) = match raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        Some(hex) => (hex, 16),
+        None => (raw, 10),
+    };
+    if digits.is_empty() || digits.len() > if radix == 16 { 64 } else { 78 }
+        || !digits.bytes().all(|c| c.is_ascii_digit() || (radix == 16 && c.is_ascii_hexdigit()))
+    {
+        return Err(os_err("bad mint action value"));
+    }
+    U256::from_str_radix(digits, radix).map_err(|_| os_err("bad mint action value"))
+}
+
+fn check_mint_price(price: U256, quantity: u64, value: U256) -> AppResult<()> {
+    if price.checked_mul(U256::from(quantity)) != Some(value) {
+        return Err(os_err("mint action price mismatch"));
+    }
+    Ok(())
 }
 
 fn validate_mint_action(
@@ -1362,21 +1398,29 @@ fn validate_mint_action(
     stage_index: u32,
     quantity: u64,
     expected_network: u64,
-) -> AppResult<()> {
+) -> AppResult<U256> {
     if action.network_id != expected_network {
         return Err(os_err("mint action network mismatch"));
     }
-    if action.to.is_empty() {
-        return Err(os_err("empty mint action to"));
+    if !action.to.eq_ignore_ascii_case(crate::mint::seadrop::SEADROP_ADDRESS) {
+        return Err(os_err("untrusted SeaDrop target"));
     }
-    validate_stage_calldata(
+    let value = parse_mint_value(&action.value_wei)?;
+    if quantity == 0 || value % U256::from(quantity) != U256::ZERO {
+        return Err(os_err("invalid mint action quantity or total"));
+    }
+    let price = validate_stage_calldata(
         &action.calldata,
         resolved,
         wallet,
         stage_type,
         stage_index,
         quantity,
-    )
+    )?;
+    if let Some(price) = price {
+        check_mint_price(price, quantity, value)?;
+    }
+    Ok(value)
 }
 
 /// Erc721SeaDropV1 calldata checks (port of osnm-z `validate_stage_calldata`).
@@ -1387,13 +1431,14 @@ fn validate_stage_calldata(
     stage_type: &str,
     stage_index: u32,
     quantity: u64,
-) -> AppResult<()> {
+) -> AppResult<Option<U256>> {
     let raw = calldata_hex.trim_start_matches("0x");
     if !raw.len().is_multiple_of(2) {
         return Err(os_err("odd calldata length"));
     }
     let bytes = hex::decode(raw).map_err(|_| os_err("calldata not hex"))?;
-    if bytes.len() < 4 + 9 * 32 {
+    let words = if stage_type == "PUBLIC_SALE" { 4 } else { 9 };
+    if bytes.len() < 4 + words * 32 {
         return Err(os_err("calldata too short for stage validation"));
     }
     let expected_selector: [u8; 4] = match stage_type {
@@ -1425,10 +1470,12 @@ fn validate_stage_calldata(
         if stage_index != 0 {
             return Err(os_err("public sale stage index must be 0"));
         }
-    } else if decode_abi_u64(&bytes, 8)? != u64::from(stage_index) {
+        return Ok(None);
+    }
+    if decode_abi_u64(&bytes, 8)? != u64::from(stage_index) {
         return Err(os_err("mint stage index mismatch"));
     }
-    Ok(())
+    Ok(Some(U256::from_be_slice(abi_word(&bytes, 4)?)))
 }
 
 fn abi_word(bytes: &[u8], word_index: usize) -> AppResult<&[u8]> {
@@ -1617,29 +1664,24 @@ pub fn assess_stages(stages: &[StageAssessment]) -> (bool, String) {
 }
 
 /// Best stage to mint: private eligible first (FCFS/presale), else open PUBLIC_SALE.
-/// Among eligible private stages prefer paid (FCFS with price) over free (GTD),
-/// then prefer a stage that has already opened (or whose start is unknown).
-/// Stages whose `endTime` has passed are skipped — minting them reverts.
+fn eligible(stage: &StageAssessment) -> bool {
+    stage.is_eligible.unwrap_or(stage.stage_type == "PUBLIC_SALE")
+}
+
+/// Only rank stages that are currently open. Paid private stages win ties.
 pub fn pick_eligible_stage(stages: &[StageAssessment]) -> Option<&StageAssessment> {
-    let now = crate::db::now_ms();
-    let not_ended = |s: &&StageAssessment| !s.ends_at_ms.map(|t| t <= now).unwrap_or(false);
-    let private: Vec<&StageAssessment> = stages
-        .iter()
-        .filter(|s| s.stage_type != "PUBLIC_SALE" && s.is_eligible == Some(true) && not_ended(s))
-        .collect();
-    if !private.is_empty() {
-        let is_paid = |s: &&StageAssessment| s.price_usd.map(|p| p > 0.0).unwrap_or(false);
-        if let Some(paid) = private.iter().find(|s| is_paid(s)) {
-            return Some(*paid);
-        }
-        let open_or_unknown = private
-            .iter()
-            .find(|s| s.starts_at_ms.map(|t| t <= now).unwrap_or(true));
-        return open_or_unknown.or(private.first()).copied();
-    }
-    stages
-        .iter()
-        .find(|s| s.stage_type == "PUBLIC_SALE" && s.is_eligible != Some(false) && not_ended(s))
+    pick_stage_at(stages, crate::db::now_ms())
+}
+
+fn pick_stage_at(stages: &[StageAssessment], now: i64) -> Option<&StageAssessment> {
+    stages.iter()
+        .filter(|s| eligible(s) && s.starts_at_ms.is_none_or(|t| t <= now)
+            && s.ends_at_ms.is_none_or(|t| t > now))
+        .min_by_key(|s| {
+            if s.stage_type == "PUBLIC_SALE" { 2 }
+            else if s.price_usd.is_some_and(|p| p > 0.0) { 0 }
+            else { 1 }
+        })
 }
 
 /// Resolve collection once, then plan a single-wallet OpenSea stage mint.
@@ -1752,8 +1794,8 @@ pub async fn check_wallet_stages(
                 (None, _) => ("unknown".to_string(), "—".to_string()),
             };
             WalletStageResult {
+                eligible: eligible(&s),
                 stage_type: s.stage_type,
-                eligible: s.is_eligible.unwrap_or(false),
                 max_quantity: s
                     .eligible_max_total_mintable_by_wallet
                     .or(s.max_total_mintable_by_wallet),
@@ -1920,7 +1962,7 @@ mod tests {
                 stage_index: 2,
                 is_eligible: Some(true),
                 price_usd: Some(1.02),               // paid FCFS — should win
-                starts_at_ms: Some(now_ms + 30_000), // not open yet
+                starts_at_ms: Some(now_ms - 30_000),
                 ..Default::default()
             },
         ];
@@ -1934,6 +1976,69 @@ mod tests {
         let (ok, detail) = assess_stages(&[]);
         assert!(!ok);
         assert!(detail.contains("no drop stages"));
+    }
+
+    #[test]
+    fn live_public_beats_future_private_and_respects_explicit_denial() {
+        let mut stages = [
+            StageAssessment { stage_type: "SIGNED_PRESALE".into(), is_eligible: Some(true),
+                price_usd: Some(1.0), starts_at_ms: Some(20), ..Default::default() },
+            StageAssessment { stage_type: "PUBLIC_SALE".into(), ..Default::default() },
+        ];
+        assert_eq!(pick_stage_at(&stages, 10).unwrap().stage_type, "PUBLIC_SALE");
+        stages[1].is_eligible = Some(false);
+        assert!(pick_stage_at(&stages, 10).is_none());
+        assert_eq!(pick_stage_at(&stages, 20).unwrap().stage_type, "SIGNED_PRESALE");
+    }
+
+    #[test]
+    fn api_keys_exclude_siwe_graphql_and_lookalike_hosts() {
+        assert!(uses_api_key(&Url::parse(REST_URL).unwrap()));
+        for url in [SITE_URL, GRAPHQL_URL, "https://api.opensea.io.evil.invalid/api/v2",
+            "http://api.opensea.io/api/v2", "https://api.opensea.io:8080/api/v2"] {
+            assert!(!uses_api_key(&Url::parse(url).unwrap()));
+        }
+    }
+
+    #[test]
+    fn fresh_siwe_sessions_do_not_share_cookies() {
+        use reqwest::cookie::CookieStore;
+        let url = Url::parse(SITE_URL).unwrap();
+        let (_, first) = fresh_session().unwrap();
+        first.add_cookie_str("wallet=first; Path=/", &url);
+        let (_, next) = fresh_session().unwrap();
+        assert!(next.cookies(&url).is_none());
+        next.add_cookie_str("wallet=next; Path=/", &url);
+        assert_eq!(first.cookies(&url).unwrap(), "wallet=first");
+    }
+
+    #[test]
+    fn public_sale_four_words_canonical_target_and_checked_value() {
+        let resolved = ResolvedCollection {
+            slug: "x".into(), network_id: 1, chain_identifier: "ethereum".into(),
+            address: "0xe1dd28bb9c61dac72f7a47f0a2c712eb4976ec2f".into(),
+        };
+        let mut action = MintActionTx {
+            network_id: 1, value_wei: "0X0A".into(),
+            to: crate::mint::seadrop::SEADROP_ADDRESS.into(),
+            calldata: format!("0x161ac21f{:0>64}{}{:064x}", &resolved.address[2..], "0".repeat(128), 2),
+        };
+        let validate = |a: &MintActionTx| validate_mint_action(a, &resolved, &Address::ZERO, "PUBLIC_SALE", 0, 2, 1);
+        assert_eq!(validate(&action).unwrap(), U256::from(10));
+        assert!(validate_stage_calldata(&action.calldata, &resolved, &Address::ZERO, "SIGNED_PRESALE", 1, 2).is_err());
+        for value in ["-1", "+1", "0x", "0x1", "1e2", " 2", ""] {
+            action.value_wei = value.into();
+            assert!(validate(&action).is_err());
+        }
+        assert!(parse_mint_value(&"9".repeat(78)).is_err());
+        assert!(check_mint_price(U256::MAX, 2, U256::ZERO).is_err());
+        action.value_wei = "0xa".into();
+        assert!(validate(&action).is_ok());
+        action.to = resolved.address.clone();
+        assert!(validate(&action).is_err());
+        action.to = crate::mint::seadrop::SEADROP_ADDRESS.into();
+        action.calldata.truncate(action.calldata.len() - 2);
+        assert!(validate(&action).is_err());
     }
 
     #[test]
@@ -1963,6 +2068,14 @@ mod tests {
         }
         body.push_str(&format!("{:0>64}", "2")); // stage index 8
         let cd = format!("0x{body}");
+        let mut action = MintActionTx {
+            network_id: 4663, value_wei: "1".into(),
+            to: crate::mint::seadrop::SEADROP_ADDRESS.into(), calldata: cd.clone(),
+        };
+        let validate = |a: &MintActionTx| validate_mint_action(a, &resolved, &wallet, "SIGNED_PRESALE", 2, 1, 4663);
+        assert!(validate(&action).is_err());
+        action.value_wei = "0".into();
+        assert!(validate(&action).is_ok());
         validate_stage_calldata(&cd, &resolved, &wallet, "SIGNED_PRESALE", 2, 1).unwrap();
         assert!(validate_stage_calldata(&cd, &resolved, &wallet, "SIGNED_PRESALE", 3, 1).is_err());
         assert!(validate_stage_calldata(&cd, &resolved, &wallet, "SIGNED_PRESALE", 2, 2).is_err());

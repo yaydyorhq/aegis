@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 
 #[tauri::command]
 pub fn mint_list() -> AppResult<Vec<MintTaskRow>> {
+    if !crate::vault::is_unlocked()? {
+        return Err(AppError::VaultLocked);
+    }
     mint::list_tasks()
 }
 
@@ -22,9 +25,11 @@ pub async fn mint_seadrop_plan(
 ) -> AppResult<SeaDropPlan> {
     let chain = crate::chain::list_chains()?
         .into_iter()
-        .find(|c| c.id == chain_id || c.chain_id == chain_id)
+        .find(|c| c.chain_id == chain_id)
         .ok_or_else(|| AppError::NotFound(format!("chain {chain_id}")))?;
-    let plan = seadrop::build_public_mint_plan(&chain.rpc_url, &nft_contract, quantity).await?;
+    let endpoints = crate::chain::rpc_candidates(chain_id, &chain.rpc_url);
+    let rpc = mint::pick_healthy_endpoint(&endpoints, chain_id).await?;
+    let plan = seadrop::build_public_mint_plan(&rpc, &nft_contract, quantity).await?;
     wallet_store::log_activity(
         "mint.seadrop_plan",
         &format!(
@@ -283,7 +288,7 @@ pub async fn mint_opensea_plan(
     }
     let chain = crate::chain::list_chains()?
         .into_iter()
-        .find(|c| c.id == chain_id || c.chain_id == chain_id)
+        .find(|c| c.chain_id == chain_id)
         .ok_or_else(|| AppError::NotFound(format!("chain {chain_id}")))?;
     let expected = u64::try_from(chain.chain_id).unwrap_or(0);
     let wallet = wallet_store::get_wallet(wallet_id)?;
@@ -346,7 +351,7 @@ pub async fn mint_opensea_enqueue(args: MintOpenSeaEnqueueArgs) -> AppResult<Enq
     }
     let chain = crate::chain::list_chains()?
         .into_iter()
-        .find(|c| c.id == args.chain_id || c.chain_id == args.chain_id)
+        .find(|c| c.chain_id == args.chain_id)
         .ok_or_else(|| AppError::NotFound(format!("chain {}", args.chain_id)))?;
     let expected = u64::try_from(chain.chain_id).unwrap_or(0);
     let qty = u64::try_from(args.quantity).unwrap_or(1);
@@ -565,6 +570,23 @@ pub fn mint_promote_all() -> AppResult<i64> {
 #[tauri::command]
 pub async fn mint_retry(id: i64) -> AppResult<MintTaskRow> {
     mint::retry_task(id).await
+}
+
+/// Inspect a private broadcast without signing or submitting a transaction.
+#[tauri::command]
+pub async fn mint_recheck(id: i64) -> AppResult<MintTaskRow> {
+    if !crate::vault::is_unlocked()? {
+        return Err(AppError::VaultLocked);
+    }
+    mint::recheck_task(id).await
+}
+
+#[tauri::command]
+pub fn mint_dismiss(id: i64, hash: String, confirmed: bool) -> AppResult<MintTaskRow> {
+    if !crate::vault::is_unlocked()? {
+        return Err(AppError::VaultLocked);
+    }
+    mint::dismiss_private_task(id, &hash, confirmed)
 }
 
 /// Retry ALL failed/cancelled tasks (skips ones whose tx is confirmed/pending).
