@@ -265,8 +265,39 @@ pub fn record_rpc_probe(id: i64, ok: bool, latency_ms: u64) -> AppResult<()> {
     })
 }
 
-/// Expand `{key}` placeholders in an RPC URL using enabled credentials from
-/// `provider_credentials` (matching Alchemy, Ankr, or Infura by hostname).
+fn rpc_key_provider(template: &str) -> Option<(&'static str, reqwest::Url)> {
+    let url = reqwest::Url::parse(template).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty() || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    // A substitution must never change the authority, including the host.
+    let probe = reqwest::Url::parse(&template.replace("{key}", "probe")).ok()?;
+    if url.origin() != probe.origin() {
+        return None;
+    }
+    let host = url.host_str()?;
+    let matches_domain = |domain: &str| {
+        host == domain || host.strip_suffix(domain).is_some_and(|s| s.ends_with('.'))
+    };
+    let provider = if matches_domain("alchemy.com") {
+        "alchemy"
+    } else if matches_domain("ankr.com") {
+        "ankr"
+    } else if matches_domain("infura.io") {
+        "infura"
+    } else {
+        "custom"
+    };
+    if provider != "custom" && url.scheme() != "https" {
+        return None;
+    }
+    Some((provider, url))
+}
+
+/// Expand only keys belonging to the template's provider or custom origin.
 pub fn expand_rpc_url(url: &str) -> Vec<String> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
@@ -275,17 +306,10 @@ pub fn expand_rpc_url(url: &str) -> Vec<String> {
     if !trimmed.contains("{key}") {
         return vec![trimmed.to_string()];
     }
-    let lower = trimmed.to_ascii_lowercase();
-    let provider = if lower.contains("alchemy.com") {
-        "alchemy"
-    } else if lower.contains("ankr.com") {
-        "ankr"
-    } else if lower.contains("infura.io") {
-        "infura"
-    } else {
-        "custom"
+    let Some((provider, url)) = rpc_key_provider(trimmed) else {
+        return Vec::new();
     };
-    let keys = crate::credentials::all_keys(provider);
+    let keys = crate::credentials::matching_keys(provider, (provider == "custom").then_some(&url));
     keys.into_iter()
         .map(|k| trimmed.replace("{key}", &k))
         .collect()
@@ -367,6 +391,16 @@ fn rpc_client() -> &'static reqwest::Client {
     RPC_CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .timeout(Duration::from_secs(12))
+            // Do not forward credentials or signed transaction bodies to a
+            // different origin via an HTTP redirect.
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() < 5 && attempt.previous().first()
+                    .is_some_and(|first| first.origin() == attempt.url().origin()) {
+                    attempt.follow()
+                } else {
+                    attempt.stop()
+                }
+            }))
             .user_agent(concat!("aegis/", env!("CARGO_PKG_VERSION")))
             .pool_max_idle_per_host(8)
             .pool_idle_timeout(Duration::from_secs(90))
@@ -424,15 +458,20 @@ pub async fn rpc_call(rpc_url: &str, method: &str, params: serde_json::Value) ->
 
     let mut attempt = 0u32;
     loop {
+        let mut retryable = false;
         let attempt_result: AppResult<serde_json::Value> = async {
             let resp = client
                 .post(rpc_url)
                 .json(&body)
                 .send()
                 .await
-                .map_err(|e| AppError::Rpc(redact_urls_in(&e.to_string())))?;
+                .map_err(|e| {
+                    retryable = e.is_timeout() || e.is_connect() || (e.is_request() && !e.is_builder());
+                    AppError::Rpc(redact_urls_in(&e.to_string()))
+                })?;
             let status = resp.status();
             if is_transient_status(status.as_u16()) {
+                retryable = true;
                 return Err(AppError::Rpc(format!("HTTP {status}")));
             }
             if !status.is_success() {
@@ -456,8 +495,12 @@ pub async fn rpc_call(rpc_url: &str, method: &str, params: serde_json::Value) ->
             let v: serde_json::Value = resp
                 .json()
                 .await
-                .map_err(|e| AppError::Rpc(redact_urls_in(&e.to_string())))?;
+                .map_err(|e| {
+                    retryable = e.is_timeout() || e.is_body();
+                    AppError::Rpc(redact_urls_in(&e.to_string()))
+                })?;
             if let Some(err) = v.get("error") {
+                retryable = transient_rpc_error(err);
                 return Err(AppError::Rpc(err.to_string()));
             }
             Ok(v)
@@ -467,15 +510,9 @@ pub async fn rpc_call(rpc_url: &str, method: &str, params: serde_json::Value) ->
         match attempt_result {
             Ok(v) => return Ok(v),
             Err(e) => {
-                let retryable = match &e {
-                    AppError::Rpc(msg) => {
-                        msg.starts_with("HTTP 429")
-                            || msg.starts_with("HTTP 5")
-                            || !msg.starts_with("HTTP ")
-                    }
-                    _ => false,
-                };
-                if !retryable || attempt >= RPC_MAX_ATTEMPTS {
+                // A second send could mask a lost acknowledgement with a
+                // deterministic rejection. Let the broadcaster track every reply.
+                if method == "eth_sendRawTransaction" || !retryable || attempt >= RPC_MAX_ATTEMPTS {
                     return Err(e);
                 }
                 tokio::time::sleep(Duration::from_millis(backoff_delay_ms(attempt))).await;
@@ -801,22 +838,6 @@ pub fn is_range_error(e: &AppError) -> bool {
 /// When the chain row lists multiple endpoints, requests rotate across them
 /// to spread load. `on_tick(scanned_blocks, total_blocks)` fires after each
 /// successful chunk.
-pub async fn get_logs_adaptive(
-    rpc_url: &str,
-    from_block: u64,
-    to_block: u64,
-    address: Option<&str>,
-    topics: Vec<serde_json::Value>,
-    on_tick: Option<&(dyn Fn(u64, u64) + Sync)>,
-) -> AppResult<Vec<serde_json::Value>> {
-    let endpoints: Vec<String> = endpoint_list(rpc_url)
-        .into_iter()
-        .flat_map(|u| expand_rpc_url(&u))
-        .filter(|s| !s.is_empty())
-        .collect();
-    get_logs_adaptive_candidates(&endpoints, from_block, to_block, address, topics, on_tick).await
-}
-
 pub async fn get_logs_adaptive_candidates(
     endpoints: &[String],
     from_block: u64,
@@ -898,7 +919,8 @@ pub async fn get_transaction_count(rpc_url: &str, address: &str) -> AppResult<u6
         .and_then(|r| r.as_str())
         .ok_or_else(|| AppError::Rpc("missing nonce".into()))?;
     u64::from_str_radix(hex_id.trim_start_matches("0x"), 16)
-        .map_err(|_| AppError::Rpc("bad nonce".into()))
+        .ok().filter(|n| i64::try_from(*n).is_ok())
+        .ok_or_else(|| AppError::Rpc("bad nonce".into()))
 }
 
 pub async fn estimate_gas(rpc_url: &str, tx: serde_json::Value) -> AppResult<u64> {
@@ -921,27 +943,50 @@ pub async fn gas_price(rpc_url: &str) -> AppResult<u128> {
         .map_err(|_| AppError::Rpc("bad gasPrice".into()))
 }
 
+pub(crate) fn signed_tx_hash(raw: &str) -> AppResult<String> {
+    let bytes = hex::decode(raw.trim_start_matches("0x"))
+        .map_err(|_| AppError::Invalid("signed transaction is not hex".into()))?;
+    Ok(format!("0x{}", hex::encode(alloy::primitives::keccak256(&bytes))))
+}
+
+fn validate_broadcast(v: &serde_json::Value, expected: String) -> AppResult<String> {
+    if v.get("result").and_then(|r| r.as_str()).is_some_and(|h| h.eq_ignore_ascii_case(&expected)) {
+        Ok(expected)
+    } else {
+        // The RPC may have accepted the bytes. Never track an unrelated hash.
+        Err(AppError::Rpc("ambiguous broadcast: RPC transaction hash mismatch".into()))
+    }
+}
+
 pub async fn send_raw_transaction(rpc_url: &str, raw: &str) -> AppResult<String> {
+    let expected = signed_tx_hash(raw)?;
     let v = rpc_call(
         rpc_url,
         "eth_sendRawTransaction",
         serde_json::json!([raw]),
     )
     .await?;
-    v.get("result")
-        .and_then(|r| r.as_str())
-        .map(|s| s.to_string())
-        .ok_or_else(|| AppError::Rpc("missing tx hash".into()))
+    validate_broadcast(&v, expected)
 }
 
 pub async fn get_receipt(rpc_url: &str, tx_hash: &str) -> AppResult<Option<serde_json::Value>> {
     let v = rpc_call(rpc_url, "eth_getTransactionReceipt", serde_json::json!([tx_hash])).await?;
-    let result = v.get("result").cloned().unwrap_or(serde_json::Value::Null);
+    parse_receipt(v, tx_hash)
+}
+
+fn parse_receipt(mut v: serde_json::Value, tx_hash: &str) -> AppResult<Option<serde_json::Value>> {
+    let result = v.get_mut("result")
+        .ok_or_else(|| AppError::Rpc("missing receipt result".into()))?;
     if result.is_null() {
-        Ok(None)
-    } else {
-        Ok(Some(result))
+        return Ok(None);
     }
+    if !result.get("transactionHash").and_then(|v| v.as_str())
+        .is_some_and(|h| h.eq_ignore_ascii_case(tx_hash))
+        || !matches!(result.get("status").and_then(|v| v.as_str()), Some("0x0" | "0x1"))
+    {
+        return Err(AppError::Rpc("invalid receipt status or transaction hash".into()));
+    }
+    Ok(Some(result.take()))
 }
 
 const RPC_MAX_ATTEMPTS: u32 = 3;
@@ -957,11 +1002,13 @@ pub fn redact_urls_in(msg: &str) -> String {
     const MARKERS: [&str; 2] = ["https://", "http://"];
     const STOP: [char; 8] = [' ', ')', '\'', '"', ',', '\n', '\t', '`'];
     let mut out = String::with_capacity(msg.len());
+    let lower = msg.to_ascii_lowercase();
+    let mut search = lower.as_str();
     let mut rest = msg;
     loop {
         let mut best: Option<(usize, &'static str)> = None;
         for m in MARKERS {
-            if let Some(i) = rest.find(m) {
+            if let Some(i) = search.find(m) {
                 if best.map(|(b, _)| i < b).unwrap_or(true) {
                     best = Some((i, m));
                 }
@@ -988,6 +1035,7 @@ pub fn redact_urls_in(msg: &str) -> String {
         out.push_str(host);
         out.push_str("/...");
         rest = &rest[url_end..];
+        search = &search[url_end..];
     }
     out
 }
@@ -996,6 +1044,20 @@ pub fn redact_urls_in(msg: &str) -> String {
 /// `https://eth-mainnet.g.alchemy.com/...`
 pub fn redact_rpc(url: &str) -> String {
     redact_urls_in(url)
+}
+
+fn transient_rpc_error(error: &serde_json::Value) -> bool {
+    let code = error.get("code").and_then(|v| v.as_i64());
+    let msg = error.get("message").and_then(|v| v.as_str()).unwrap_or_default().to_ascii_lowercase();
+    if matches!(code, Some(3 | -32700 | -32600 | -32601 | -32602 | -32003))
+        || ["revert", "invalid param", "nonce", "insufficient funds", "underpriced",
+            "already known", "block range", "too many results"].iter().any(|s| msg.contains(*s))
+    {
+        return false;
+    }
+    code == Some(429)
+        || ["rate limit", "too many requests", "timeout", "timed out", "server busy",
+            "server is busy", "temporarily unavailable"].iter().any(|s| msg.contains(*s))
 }
 
 fn is_transient_status(status: u16) -> bool {
@@ -1009,6 +1071,66 @@ fn backoff_delay_ms(attempt: u32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rpc_keys_use_the_parsed_host_and_never_a_url_substring() {
+        for (provider, template) in provider_rpc_templates(1) {
+            assert_eq!(rpc_key_provider(template).unwrap().0, provider);
+        }
+        for template in [
+            "https://example.invalid/infura.io/{key}",
+            "https://alchemy.com.example.invalid/{key}",
+            "https://otherankr.com/?api={key}",
+        ] {
+            assert_eq!(rpc_key_provider(template).unwrap().0, "custom");
+        }
+        for template in [
+            "https://{key}.alchemy.com/v2",
+            "https://user@example.invalid/{key}",
+            "http://rpc.ankr.com/eth/{key}",
+        ] {
+            assert!(rpc_key_provider(template).is_none());
+        }
+    }
+
+    #[test]
+    fn mismatched_rpc_hash_cannot_replace_the_local_hash() {
+        let hash = signed_tx_hash("0x010203").unwrap();
+        let good = serde_json::json!({"result": hash.to_uppercase()});
+        assert_eq!(validate_broadcast(&good, hash.clone()).unwrap(), hash);
+        for bad in [serde_json::json!({}), serde_json::json!({"result": "0xabc"})] {
+            assert!(validate_broadcast(&bad, hash.clone()).is_err());
+        }
+    }
+
+    #[test]
+    fn receipt_requires_explicit_result_matching_hash_and_status() {
+        use serde_json::json;
+        assert!(parse_receipt(json!({"result": null}), "0xa").unwrap().is_none());
+        assert!(parse_receipt(json!({}), "0xa").is_err());
+        for invalid in [
+            json!({}), json!({"transactionHash":"0xa"}), json!({"status":"0x1"}),
+            json!({"transactionHash":"0xb","status":"0x1"}),
+            json!({"transactionHash":"0xa","status":"0x2"}),
+        ] {
+            assert!(parse_receipt(json!({"result": invalid}), "0xa").is_err());
+        }
+        for status in ["0x0", "0x1"] {
+            let v = json!({"result": {"transactionHash":"0xA","status":status}});
+            assert_eq!(parse_receipt(v, "0xa").unwrap().unwrap()["status"], status);
+        }
+    }
+
+    #[test]
+    fn deterministic_rpc_errors_do_not_back_off() {
+        for (code, message) in [(3, "timeout"), (-32602, "invalid params"), (-32000, "execution reverted: server busy"),
+            (-32000, "nonce too low"), (-32000, "insufficient funds"), (-32005, "block range too large"), (-32603, "unknown")] {
+            assert!(!transient_rpc_error(&serde_json::json!({ "code": code, "message": message })));
+        }
+        for (code, message) in [(429, "quota"), (-32005, "rate limit exceeded"), (-32603, "server busy"), (-32000, "timeout")] {
+            assert!(transient_rpc_error(&serde_json::json!({ "code": code, "message": message })));
+        }
+    }
 
     #[test]
     fn transient_statuses_are_429_and_5xx() {

@@ -1,4 +1,5 @@
 use crate::chain;
+use crate::chain::nft::Coverage;
 use crate::error::AppResult;
 use crate::wallet_store;
 use serde::Serialize;
@@ -20,6 +21,20 @@ pub struct NftScanResult {
     pub scanned: usize,
 }
 
+fn scan_address(wallet_id: Option<i64>, address: Option<String>) -> AppResult<String> {
+    let stored = wallet_id.map(wallet_store::get_wallet).transpose()?.map(|w| w.address);
+    let addr = address.as_deref().or(stored.as_deref()).unwrap_or_default().trim().to_ascii_lowercase();
+    if addr.len() != 42 || !addr.starts_with("0x") || !addr[2..].bytes().all(|c| c.is_ascii_hexdigit())
+        || stored.is_some_and(|w| !w.eq_ignore_ascii_case(&addr)) {
+        return Err(crate::error::AppError::Invalid("invalid or mismatched wallet address".into()));
+    }
+    Ok(addr)
+}
+
+fn sync_coverage(filtered: bool, next: Option<&str>, valid: bool) -> Coverage {
+    if !filtered && next.is_none() && valid { Coverage::All } else { Coverage::Partial }
+}
+
 #[tauri::command]
 pub async fn nft_scan(
     app: tauri::AppHandle,
@@ -28,22 +43,14 @@ pub async fn nft_scan(
     chain_id: i64,
     window_blocks: Option<u64>,
 ) -> AppResult<NftScanResult> {
-    let addr = match (address, wallet_id) {
-        (Some(a), _) => a,
-        (None, Some(id)) => wallet_store::get_wallet(id)?.address,
-        (None, None) => {
-            return Err(crate::error::AppError::Invalid(
-                "address or wallet_id required".into(),
-            ))
-        }
-    };
+    let addr = scan_address(wallet_id, address)?;
     let window = window_blocks.unwrap_or(0);
     emit_progress(&app, "logs", 0, 0);
     let progress_app = app.clone();
     let on_progress = move |done: u64, total: u64| {
         emit_progress(&progress_app, "logs", done, total);
     };
-    let owned = crate::chain::nft::scan_wallet_nfts(&addr, chain_id, window, &on_progress).await?;
+    let (owned, sold) = crate::chain::nft::scan_wallet_nfts(&addr, chain_id, window, &on_progress).await?;
 
     let chains = chain::list_chains()?;
     let chain_row = chains
@@ -140,11 +147,13 @@ pub async fn nft_scan(
     if let Some(os) = &os_client {
         enrich_cache_items_rarity(os, chain_id, &mut cache_items).await;
     }
-    crate::chain::nft::cache_nfts_full(wallet_id, chain_id, &cache_items)?;
+    let coverage = if window == 0 { Coverage::Erc721 } else { Coverage::Partial };
+    crate::chain::nft::update_cache(wallet_id, chain_id, &cache_items, coverage, &sold)?;
     let cached_now = crate::chain::nft::list_cached_nfts(wallet_id)
         .unwrap_or(items)
         .into_iter()
-        .filter(|r| r.chain_id == chain_id)
+        .filter(|r| r.chain_id == chain_id && (wallet_id.is_some() || cache_items.iter()
+            .any(|item| item.contract.eq_ignore_ascii_case(&r.contract) && item.token_id == r.token_id)))
         .collect::<Vec<_>>();
     wallet_store::log_activity(
         "nft.scan",
@@ -296,24 +305,7 @@ pub async fn nft_sync_opensea(
     chain_id: i64,
     collection_slug: Option<String>,
 ) -> AppResult<NftScanResult> {
-    let addr_raw = match (address, wallet_id) {
-        (Some(a), _) => a.trim().to_string(),
-        (None, Some(id)) => wallet_store::get_wallet(id)?.address,
-        (None, None) => {
-            return Err(crate::error::AppError::Invalid(
-                "address or wallet_id required".into(),
-            ))
-        }
-    };
-    if addr_raw.len() != 42
-        || !(addr_raw.starts_with("0x") || addr_raw.starts_with("0X"))
-        || !addr_raw[2..].chars().all(|c| c.is_ascii_hexdigit())
-    {
-        return Err(crate::error::AppError::Invalid(
-            "address must be 0x + 40 hex chars".into(),
-        ));
-    }
-    let addr = format!("0x{}", addr_raw[2..].to_ascii_lowercase());
+    let addr = scan_address(wallet_id, address)?;
     let chain_slug = crate::chain::nft::opensea_chain_slug(chain_id).ok_or_else(|| {
         crate::error::AppError::Invalid(format!("chain {chain_id} is not supported on OpenSea"))
     })?;
@@ -327,6 +319,7 @@ pub async fn nft_sync_opensea(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
+    let mut valid = true;
     let base_path = format!("/chain/{chain_slug}/account/{addr}/nfts");
     for _page in 0..10 {
         let mut query: Vec<(&str, &str)> = vec![("limit", "200")];
@@ -337,6 +330,9 @@ pub async fn nft_sync_opensea(
             query.push(("next", next.as_str()));
         }
         let body = os.rest_get_json_query(&base_path, &query).await?;
+        if !body.get("next").is_none_or(|v| v.is_null() || v.is_string()) {
+            valid = false;
+        }
         if let Some(nfts) = body.get("nfts").and_then(|v| v.as_array()) {
             for nft in nfts {
                 let contract = nft
@@ -352,6 +348,7 @@ pub async fn nft_sync_opensea(
                     .trim()
                     .to_string();
                 if contract.is_empty() || token_id.is_empty() {
+                    valid = false;
                     continue;
                 }
                 let standard = nft
@@ -420,6 +417,8 @@ pub async fn nft_sync_opensea(
                     collection_slug: slug,
                 });
             }
+        } else {
+            valid = false;
         }
         cursor = body
             .get("next")
@@ -433,10 +432,12 @@ pub async fn nft_sync_opensea(
 
     enrich_cache_items_rarity(&os, chain_id, &mut cache_items).await;
     emit_progress(&app, "opensea", 1, 1);
-    crate::chain::nft::cache_nfts_full(wallet_id, chain_id, &cache_items)?;
+    let coverage = sync_coverage(slug_filter.is_some(), cursor.as_deref(), valid);
+    crate::chain::nft::update_cache(wallet_id, chain_id, &cache_items, coverage, &[])?;
     let items: Vec<crate::chain::nft::NftItem> = crate::chain::nft::list_cached_nfts(wallet_id)?
         .into_iter()
-        .filter(|r| r.chain_id == chain_id)
+        .filter(|r| r.chain_id == chain_id && (wallet_id.is_some() || cache_items.iter()
+            .any(|item| item.contract.eq_ignore_ascii_case(&r.contract) && item.token_id == r.token_id)))
         .collect();
     wallet_store::log_activity(
         "nft.sync_opensea",
@@ -504,10 +505,22 @@ pub async fn nft_enrich_rarity(
 
 #[tauri::command]
 pub fn gallery_list(wallet_id: Option<i64>) -> AppResult<Vec<crate::chain::nft::NftItem>> {
-    crate::chain::nft::list_cached_nfts(wallet_id)
+    match wallet_id {
+        Some(id) => crate::chain::nft::list_cached_nfts(Some(id)),
+        None => crate::chain::nft::owned_gallery(),
+    }
 }
 
 #[tauri::command]
 pub async fn nft_metadata(uri: String) -> AppResult<(Option<String>, Option<String>)> {
     crate::chain::nft::fetch_metadata(&uri).await
+}
+
+#[test]
+fn only_complete_unfiltered_opensea_scans_replace_holdings() {
+    assert_eq!(sync_coverage(false, None, true), Coverage::All);
+    assert_eq!(sync_coverage(false, Some("more"), true), Coverage::Partial);
+    assert_eq!(sync_coverage(true, None, true), Coverage::Partial);
+    assert_eq!(sync_coverage(false, None, false), Coverage::Partial);
+    assert!(scan_address(None, Some("bad".into())).is_err());
 }

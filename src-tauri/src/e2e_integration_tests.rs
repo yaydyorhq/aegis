@@ -106,6 +106,10 @@ mod e2e_integration {
         // Lock vault — encrypt/decrypt must fail
         vault::lock().unwrap();
         assert!(!vault::is_unlocked().unwrap());
+        assert!(matches!(
+            crate::commands::mint::mint_list(),
+            Err(crate::error::AppError::VaultLocked)
+        ));
         assert!(vault::encrypt(b"test").is_err());
         assert!(vault::decrypt(&nonce, &ct).is_err());
 

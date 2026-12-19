@@ -23,6 +23,12 @@ mod wallet_store;
 
 use tauri::Manager;
 
+// Deny new application commands by default while locked. meta_get checks
+// the key itself so the webview can render the saved profile and theme.
+fn public_ipc(command: &str) -> bool {
+    matches!(command, "vault_status" | "vault_unlock" | "vault_lock" | "meta_get")
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Release is panic=abort with no console: leave the panic in the log first.
@@ -81,7 +87,8 @@ pub fn run() {
                     // Prep lead (T-10s): warm RPC sockets, nonce/gas and OpenSea
                     // metadata for tasks that are about to fire. Fire and forget —
                     // it must never delay the actual run.
-                    match mint::due_for_prep(db::now_ms()) {
+                    let unlocked = vault::is_unlocked().unwrap_or(false);
+                    match if unlocked { mint::due_for_prep(db::now_ms()) } else { Ok(Vec::new()) } {
                         Ok(ids) => {
                             for id in ids {
                                 tauri::async_runtime::spawn(async move {
@@ -140,10 +147,10 @@ pub fn run() {
                         .flatten()
                         .and_then(|v| v.parse::<u64>().ok())
                         .unwrap_or(0);
-                    if minutes == 0 {
+                    if minutes == 0 || !vault::is_unlocked().unwrap_or(false) {
                         continue;
                     }
-                    if last_auto.elapsed() < tokio::time::Duration::from_secs(minutes * 60) {
+                    if last_auto.elapsed() < tokio::time::Duration::from_secs(minutes.saturating_mul(60)) {
                         continue;
                     }
                     last_auto = tokio::time::Instant::now();
@@ -170,7 +177,8 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler({
+            let dispatch: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
             // vault + wallet
             commands::vault::vault_status,
             commands::vault::vault_unlock,
@@ -219,6 +227,8 @@ pub fn run() {
             commands::mint::mint_promote,
             commands::mint::mint_promote_all,
             commands::mint::mint_retry,
+            commands::mint::mint_recheck,
+            commands::mint::mint_dismiss,
             commands::mint::mint_retry_all,
             commands::mint::mint_seadrop_plan,
             commands::mint::mint_opensea_plan,
@@ -280,12 +290,34 @@ pub fn run() {
             commands::pnl::pnl_last_scan,
             commands::pnl::pnl_history,
             commands::pnl::collection_pnl_scan,
+            commands::pnl::collection_pnl_rescan,
             commands::pnl::collection_pnl_last,
             commands::pnl::collection_pnl_history,
             commands::pnl::collection_pnl_records,
             commands::pnl::collection_pnl_delete,
             commands::pnl::eth_usdt_quote,
-        ])
+            ];
+            move |invoke: tauri::ipc::Invoke<tauri::Wry>| {
+                if !public_ipc(invoke.message.command()) && !vault::is_unlocked().unwrap_or(false) {
+                    invoke.resolver.reject(error::AppError::VaultLocked);
+                    return true;
+                }
+                dispatch(invoke)
+            }
+        })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[test]
+fn locked_ipc_is_deny_by_default() {
+    for cmd in ["vault_status", "vault_unlock", "vault_lock", "meta_get"] {
+        assert!(public_ipc(cmd));
+    }
+    for cmd in ["meta_set", "wallet_list", "activity_list", "db_prune", "chain_delete",
+        "rpc_endpoint_list", "collection_pnl_rescan", "collection_pnl_delete", "gallery_list",
+        "transfer_list", "funds_start", "mint_run", "swap_quote", "instant_sell_submit",
+        "listing_submit", "stats_overview", "new_command"] {
+        assert!(!public_ipc(cmd));
+    }
 }

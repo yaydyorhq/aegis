@@ -17,10 +17,9 @@ fn parse_u256_result(v: &serde_json::Value) -> AppResult<U256> {
         .get("result")
         .and_then(|r| r.as_str())
         .ok_or_else(|| AppError::Rpc("missing eth_call result".into()))?;
-    let h = hex.trim_start_matches("0x");
-    if h.is_empty() {
-        return Ok(U256::ZERO);
-    }
+    let h = hex.strip_prefix("0x")
+        .filter(|word| word.len() == 64 && word.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| AppError::Rpc("expected a 32-byte eth_call word".into()))?;
     U256::from_str_radix(h, 16).map_err(|_| AppError::Rpc("bad eth_call word".into()))
 }
 
@@ -91,15 +90,14 @@ fn decode_abi_string(hex_result: &str) -> AppResult<String> {
             break;
         }
     }
-    if offset + 32 > raw.len() {
-        return Err(AppError::Rpc("bad string length word".into()));
-    }
+    let start = offset.checked_add(32).filter(|&n| n <= raw.len())
+        .ok_or_else(|| AppError::Rpc("bad string length word".into()))?;
     let mut lenb = [0u8; 32];
-    lenb.copy_from_slice(&raw[offset..offset + 32]);
+    lenb.copy_from_slice(&raw[offset..start]);
     let len = usize::try_from(U256::from_be_bytes(lenb))
         .map_err(|_| AppError::Rpc("bad string length".into()))?;
-    let start = offset + 32;
-    let end = (start + len).min(raw.len());
+    let end = start.checked_add(len).filter(|&n| n <= raw.len())
+        .ok_or_else(|| AppError::Rpc("truncated string".into()))?;
     Ok(String::from_utf8_lossy(&raw[start..end]).to_string())
 }
 
@@ -115,6 +113,15 @@ pub fn encode_transfer(to: &str, amount: U256) -> AppResult<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn balance_requires_full_abi_word() {
+        for bad in ["0x", "0x0", "0x01", ""] {
+            assert!(parse_u256_result(&serde_json::json!({"result": bad})).is_err());
+        }
+        let zero = format!("0x{}", "00".repeat(32));
+        assert_eq!(parse_u256_result(&serde_json::json!({"result": zero})).unwrap(), U256::ZERO);
+    }
 
     #[test]
     fn transfer_encoding_shape() {
@@ -149,5 +156,12 @@ mod tests {
         words.extend_from_slice(&w);
         let s = decode_abi_string(&format!("0x{}", hex::encode(words))).unwrap();
         assert_eq!(s, "USDC");
+    }
+
+    #[test]
+    fn invalid_symbol_ranges_are_errors() {
+        for (offset, len) in [(usize::MAX, 0usize), (32, usize::MAX), (32, 1)] {
+            assert!(decode_abi_string(&format!("0x{offset:064x}{len:064x}")).is_err());
+        }
     }
 }

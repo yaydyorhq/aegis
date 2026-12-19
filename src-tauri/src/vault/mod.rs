@@ -66,27 +66,33 @@ fn vault() -> &'static Mutex<Option<VaultInner>> {
     VAULT.get_or_init(|| Mutex::new(None))
 }
 
-fn get_meta(key: &str) -> AppResult<Option<String>> {
-    db::with_conn(|conn| {
-        let mut stmt = conn.prepare("SELECT value FROM meta WHERE key = ?1")?;
-        let mut rows = stmt.query([key])?;
-        if let Some(row) = rows.next()? {
-            Ok(Some(row.get(0)?))
-        } else {
-            Ok(None)
-        }
-    })
+// Serialize verification, cooldown accounting and lock without holding the
+// key mutex across database calls (credential reads take those in reverse).
+static AUTH: Mutex<()> = Mutex::new(());
+
+fn metadata(conn: &rusqlite::Connection) -> AppResult<Option<(String, String)>> {
+    let (salt, verifier, occupied): (Option<String>, Option<String>, bool) = conn.query_row(
+        "SELECT (SELECT value FROM meta WHERE key = 'vault_salt'),
+                (SELECT value FROM meta WHERE key = 'vault_verifier'),
+                EXISTS(SELECT 1 FROM wallets) OR EXISTS(SELECT 1 FROM api_keys)
+                OR EXISTS(SELECT 1 FROM provider_credentials)",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    match (salt, verifier) {
+        (Some(s), Some(v)) => Ok(Some((s, v))),
+        (None, None) if !occupied => Ok(None),
+        _ => Err(AppError::Crypto("incomplete vault metadata; restore from backup".into())),
+    }
 }
 
-fn set_meta(key: &str, value: &str) -> AppResult<()> {
-    db::with_conn(|conn| {
-        conn.execute(
-            "INSERT INTO meta(key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            rusqlite::params![key, value],
-        )?;
-        Ok(())
-    })
+fn initialize(conn: &rusqlite::Connection, salt: &str, verifier: &str) -> AppResult<()> {
+    // One atomic statement. A competing process must never overwrite a vault.
+    conn.execute(
+        "INSERT INTO meta(key, value) VALUES ('vault_salt', ?1), ('vault_verifier', ?2)",
+        [salt, verifier],
+    )?;
+    Ok(())
 }
 
 fn derive_dek(pass: &str, salt: &[u8]) -> AppResult<Zeroizing<[u8; 32]>> {
@@ -98,7 +104,7 @@ fn derive_dek(pass: &str, salt: &[u8]) -> AppResult<Zeroizing<[u8; 32]>> {
 }
 
 pub fn is_initialized() -> AppResult<bool> {
-    Ok(get_meta("vault_salt")?.is_some())
+    Ok(db::with_conn(metadata)?.is_some())
 }
 
 pub fn is_unlocked() -> AppResult<bool> {
@@ -118,60 +124,13 @@ pub fn unlock_or_create(pass: &str) -> AppResult<()> {
             "passphrase must be at least 8 characters".into(),
         ));
     }
+    let _auth = AUTH.lock().unwrap_or_else(|e| e.into_inner());
     gate_attempts()?;
-    let salt_b64 = get_meta("vault_salt")?;
-    let salt = if let Some(s) = salt_b64 {
-        hex::decode(s).map_err(|e| AppError::Crypto(e.to_string()))?
+    let dek = if let Some((salt, verifier)) = db::with_conn(metadata)? {
+        verify(pass, &salt, &verifier)?
     } else {
-        let mut salt = vec![0u8; SALT_LEN];
-        AeadOsRng.fill_bytes(&mut salt);
-        set_meta("vault_salt", &hex::encode(&salt))?;
-        salt
+        create(pass)?
     };
-
-    // Verify against stored verifier if exists
-    if let Some(verifier) = get_meta("vault_verifier")? {
-        let dek = derive_dek(pass, &salt)?;
-        let parts: Vec<&str> = verifier.split(':').collect();
-        if parts.len() != 2 {
-            return Err(AppError::Crypto("bad verifier".into()));
-        }
-        let nonce = hex::decode(parts[0]).map_err(|e| AppError::Crypto(e.to_string()))?;
-        let ct = hex::decode(parts[1]).map_err(|e| AppError::Crypto(e.to_string()))?;
-        if nonce.len() != NONCE_LEN {
-            return Err(AppError::Crypto("bad verifier nonce".into()));
-        }
-        let cipher = cipher_from(&dek);
-        let plain = cipher
-            .decrypt(Nonce::from_slice(&nonce), ct.as_ref())
-            .map_err(|_| {
-                note_attempt(false);
-                AppError::BadPassphrase
-            })?;
-        if plain != b"aegis-vault-v1" {
-            note_attempt(false);
-            return Err(AppError::BadPassphrase);
-        }
-        note_attempt(true);
-        let mut g = vault()
-            .lock()
-            .map_err(|_| AppError::Other("vault lock poisoned".into()))?;
-        *g = Some(VaultInner { dek });
-        return Ok(());
-    }
-
-    // First init: create verifier
-    let dek = derive_dek(pass, &salt)?;
-    let cipher = cipher_from(&dek);
-    let mut nonce = [0u8; NONCE_LEN];
-    AeadOsRng.fill_bytes(&mut nonce);
-    let ct = cipher
-        .encrypt(Nonce::from_slice(&nonce), b"aegis-vault-v1".as_ref())
-        .map_err(|e| AppError::Crypto(e.to_string()))?;
-    set_meta(
-        "vault_verifier",
-        &format!("{}:{}", hex::encode(nonce), hex::encode(ct)),
-    )?;
     note_attempt(true);
     let mut g = vault()
         .lock()
@@ -180,7 +139,53 @@ pub fn unlock_or_create(pass: &str) -> AppResult<()> {
     Ok(())
 }
 
+fn verify(pass: &str, salt: &str, verifier: &str) -> AppResult<Zeroizing<[u8; 32]>> {
+    let salt = hex::decode(salt).map_err(|e| AppError::Crypto(e.to_string()))?;
+    if salt.len() != SALT_LEN {
+        return Err(AppError::Crypto("bad vault salt".into()));
+    }
+    let dek = derive_dek(pass, &salt)?;
+    let parts: Vec<&str> = verifier.split(':').collect();
+    if parts.len() != 2 {
+        return Err(AppError::Crypto("bad verifier".into()));
+    }
+    let nonce = hex::decode(parts[0]).map_err(|e| AppError::Crypto(e.to_string()))?;
+    let ct = hex::decode(parts[1]).map_err(|e| AppError::Crypto(e.to_string()))?;
+    if nonce.len() != NONCE_LEN {
+        return Err(AppError::Crypto("bad verifier nonce".into()));
+    }
+    let cipher = cipher_from(&dek);
+    let plain = cipher
+        .decrypt(Nonce::from_slice(&nonce), ct.as_ref())
+        .map_err(|_| {
+            note_attempt(false);
+            AppError::BadPassphrase
+        })?;
+    if plain != b"aegis-vault-v1" {
+        note_attempt(false);
+        return Err(AppError::BadPassphrase);
+    }
+    Ok(dek)
+}
+
+fn create(pass: &str) -> AppResult<Zeroizing<[u8; 32]>> {
+    let mut salt = [0u8; SALT_LEN];
+    AeadOsRng.fill_bytes(&mut salt);
+    // First init: create verifier
+    let dek = derive_dek(pass, &salt)?;
+    let cipher = cipher_from(&dek);
+    let mut nonce = [0u8; NONCE_LEN];
+    AeadOsRng.fill_bytes(&mut nonce);
+    let ct = cipher
+        .encrypt(Nonce::from_slice(&nonce), b"aegis-vault-v1".as_ref())
+        .map_err(|e| AppError::Crypto(e.to_string()))?;
+    let verifier = format!("{}:{}", hex::encode(nonce), hex::encode(ct));
+    db::with_conn(|conn| initialize(conn, &hex::encode(salt), &verifier))?;
+    Ok(dek)
+}
+
 pub fn lock() -> AppResult<()> {
+    let _auth = AUTH.lock().unwrap_or_else(|e| e.into_inner());
     let mut g = vault()
         .lock()
         .map_err(|_| AppError::Other("vault lock poisoned".into()))?;
@@ -222,39 +227,43 @@ pub fn decrypt(nonce: &[u8], ct: &[u8]) -> AppResult<Zeroizing<Vec<u8>>> {
 }
 
 pub fn confirm_passphrase(pass: &str) -> AppResult<()> {
+    let _auth = AUTH.lock().unwrap_or_else(|e| e.into_inner());
     gate_attempts()?;
-    let salt_b64 = get_meta("vault_salt")?
+    let (salt, verifier) = db::with_conn(metadata)?
         .ok_or_else(|| AppError::NotFound("vault".into()))?;
-    let salt = hex::decode(salt_b64).map_err(|e| AppError::Crypto(e.to_string()))?;
-    let verifier = get_meta("vault_verifier")?
-        .ok_or_else(|| AppError::NotFound("vault".into()))?;
-    let dek = derive_dek(pass, &salt)?;
-    let parts: Vec<&str> = verifier.split(':').collect();
-    if parts.len() != 2 {
-        return Err(AppError::Crypto("bad verifier".into()));
-    }
-    let nonce = hex::decode(parts[0]).map_err(|e| AppError::Crypto(e.to_string()))?;
-    let ct = hex::decode(parts[1]).map_err(|e| AppError::Crypto(e.to_string()))?;
-    if nonce.len() != NONCE_LEN {
-        return Err(AppError::Crypto("bad verifier nonce".into()));
-    }
-    let cipher = cipher_from(&dek);
-    match cipher.decrypt(Nonce::from_slice(&nonce), ct.as_ref()) {
-        Ok(_) => {
-            note_attempt(true);
-            Ok(())
-        }
-        Err(_) => {
-            note_attempt(false);
-            Err(AppError::BadPassphrase)
-        }
-    }
+    verify(pass, &salt, &verifier)?;
+    note_attempt(true);
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn initialization_is_atomic_and_preserves_existing_metadata() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE wallets(id INTEGER);
+             CREATE TABLE api_keys(id INTEGER);
+             CREATE TABLE provider_credentials(id INTEGER);",
+        ).unwrap();
+        assert!(metadata(&conn).unwrap().is_none());
+        conn.execute("INSERT INTO wallets VALUES (1)", []).unwrap();
+        assert!(metadata(&conn).is_err());
+        conn.execute("DELETE FROM wallets", []).unwrap();
+        conn.execute("INSERT INTO meta VALUES ('vault_verifier', 'old')", []).unwrap();
+        assert!(initialize(&conn, "salt", "new").is_err());
+        assert!(metadata(&conn).is_err());
+        conn.execute("DELETE FROM meta", []).unwrap();
+        initialize(&conn, "salt", "original").unwrap();
+        assert!(initialize(&conn, "other", "new").is_err());
+        assert_eq!(metadata(&conn).unwrap(), Some(("salt".into(), "original".into())));
+        conn.execute("DELETE FROM meta WHERE key = 'vault_verifier'", []).unwrap();
+        assert!(metadata(&conn).is_err());
+    }
 
     fn fresh_db() {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();

@@ -128,18 +128,33 @@ pub fn first_key(provider: &str) -> Option<String> {
 
 /// All enabled credentials for `provider` in priority (`sort, id`) order.
 pub fn all_keys(provider: &str) -> Vec<String> {
+    matching_keys(provider, None)
+}
+
+fn same_origin(base: Option<&str>, target: &reqwest::Url) -> bool {
+    base.and_then(|s| reqwest::Url::parse(s).ok())
+        .is_some_and(|url| url.origin() == target.origin())
+}
+
+pub(crate) fn matching_keys(provider: &str, origin: Option<&reqwest::Url>) -> Vec<String> {
     if !vault::is_unlocked().unwrap_or(false) {
         return Vec::new();
     }
     let rows: Vec<(Vec<u8>, Vec<u8>)> = crate::db::with_conn(|conn| {
         let mut stmt = conn.prepare(
-            "SELECT key_enc, nonce FROM provider_credentials
+            "SELECT key_enc, nonce, base_url FROM provider_credentials
              WHERE provider = ?1 AND enabled = 1
              ORDER BY sort, id",
         )?;
         let mut rows = stmt.query([provider])?;
         let mut out = Vec::new();
         while let Some(r) = rows.next()? {
+            if let Some(target) = origin {
+                let base: Option<String> = r.get(2)?;
+                if !same_origin(base.as_deref(), target) {
+                    continue;
+                }
+            }
             out.push((r.get(0)?, r.get(1)?));
         }
         Ok(out)
@@ -158,4 +173,19 @@ pub fn all_keys(provider: &str) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_rpc_credentials_are_bound_to_the_configured_origin() {
+        let url = reqwest::Url::parse("https://node.example/api/{key}").unwrap();
+        assert!(same_origin(Some("https://node.example:443/rpc"), &url));
+        assert!(!same_origin(None, &url));
+        assert!(!same_origin(Some("http://node.example"), &url));
+        assert!(!same_origin(Some("https://node.example:8443"), &url));
+        assert!(!same_origin(Some("https://other.example"), &url));
+    }
 }

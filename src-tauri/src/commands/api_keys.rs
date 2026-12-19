@@ -80,6 +80,19 @@ fn clean_base_url(base_url: Option<String>) -> AppResult<Option<String>> {
     Ok(Some(url))
 }
 
+fn provider_base_url(provider: &str, raw: Option<String>) -> AppResult<Option<String>> {
+    let base = clean_base_url(raw)?;
+    if provider == "custom" {
+        let url = base.as_deref().and_then(|s| reqwest::Url::parse(s).ok())
+            .ok_or_else(|| AppError::Invalid("custom RPC requires a Base URL".into()))?;
+        if !url.has_host() || url.host_str().is_some_and(|h| h.contains(['{', '}']))
+            || !url.username().is_empty() || url.password().is_some() {
+            return Err(AppError::Invalid("use a fixed RPC host without embedded credentials".into()));
+        }
+    }
+    Ok(base)
+}
+
 fn clean_label(label: Option<String>) -> String {
     label
         .unwrap_or_default()
@@ -188,7 +201,7 @@ pub fn credential_add(
     if !vault::is_unlocked()? {
         return Err(AppError::VaultLocked);
     }
-    let base_url = clean_base_url(base_url)?;
+    let base_url = provider_base_url(&provider, base_url)?;
     let label = clean_label(label);
     let (nonce, ct) = vault::encrypt(key.as_bytes())?;
     let id = crate::db::with_conn(|conn| {
@@ -306,6 +319,26 @@ pub fn credential_reorder(id: i64, direction: String) -> AppResult<()> {
     })
 }
 
+fn same_origin(first: &reqwest::Url, next: &reqwest::Url) -> bool {
+    first.origin() == next.origin() && next.username().is_empty() && next.password().is_none()
+}
+
+pub(crate) fn credential_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() < 5 && attempt.previous().first()
+            .is_some_and(|first| same_origin(first, attempt.url())) {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
+}
+
+pub(crate) fn safe_provider_error(message: &str, key: &str) -> String {
+    let msg = crate::chain::redact_urls_in(message);
+    if key.is_empty() { msg } else { msg.replace(key, "[redacted]") }
+}
+
 #[tauri::command]
 pub async fn credential_probe(id: i64) -> AppResult<CredentialProbeResult> {
     if !vault::is_unlocked()? {
@@ -324,6 +357,7 @@ pub async fn credential_probe(id: i64) -> AppResult<CredentialProbeResult> {
     let key = Zeroizing::new(String::from_utf8_lossy(&bytes).trim().to_string());
 
     let client = reqwest::Client::builder()
+        .redirect(credential_redirects())
         .timeout(std::time::Duration::from_secs(8))
         .user_agent(concat!("aegis/", env!("CARGO_PKG_VERSION")))
         .build()
@@ -508,6 +542,7 @@ pub async fn credential_probe(id: i64) -> AppResult<CredentialProbeResult> {
         }
     };
 
+    let error = error.map(|msg| safe_provider_error(&msg, &key));
     let latency_ms = start.elapsed().as_millis() as u64;
     let now = crate::db::now_ms();
     let _ = crate::db::with_conn(|conn| {
@@ -556,7 +591,7 @@ pub fn api_key_set(provider: String, key: String, base_url: Option<String>) -> A
     if !vault::is_unlocked()? {
         return Err(AppError::VaultLocked);
     }
-    let base_url = clean_base_url(base_url)?;
+    let base_url = provider_base_url(&provider, base_url)?;
     let (nonce, ct) = vault::encrypt(key.as_bytes())?;
     crate::db::with_conn(|conn| {
         let n = conn.execute(
@@ -611,11 +646,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn credential_redirects_restrict_scheme_host_and_port() {
+        let origin = reqwest::Url::parse("https://example.org/a").unwrap();
+        assert!(same_origin(&origin, &origin.join("/b").unwrap()));
+        for target in ["http://example.org", "https://example.org:8443", "https://example.org.invalid"] {
+            assert!(!same_origin(&origin, &reqwest::Url::parse(target).unwrap()));
+        }
+        let msg = safe_provider_error("bad abc123 https://rpc.invalid/secret", "abc123");
+        assert!(!msg.contains("abc123") && !msg.contains("secret"));
+    }
+
+    #[test]
     fn provider_is_normalized_and_validated() {
         assert_eq!(validate_provider(" OpenSea ").unwrap(), "opensea");
         assert!(validate_provider("").is_err());
         assert!(validate_provider("bad provider").is_err());
         assert!(validate_provider("a/b").is_err());
+    }
+
+    #[test]
+    fn custom_provider_requires_a_fixed_origin() {
+        assert!(provider_base_url("custom", None).is_err());
+        assert!(provider_base_url("custom", Some("  ".into())).is_err());
+        assert!(provider_base_url("custom", Some("https://{key}.test".into())).is_err());
+        assert!(provider_base_url("custom", Some("https://example.test/rpc/{key}".into())).is_ok());
+        assert!(provider_base_url("infura", None).unwrap().is_none());
     }
 
     #[test]
